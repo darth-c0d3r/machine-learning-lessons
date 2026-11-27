@@ -2263,10 +2263,164 @@
 
         <hr class="divider">
 
-        <footer>
-            <span>on distributed training & inference paradigms</span>
-            <span>darth-c0d3r</span>
-        </footer>
+        <section>
+            <h2>case study: tensor parallelism by the numbers</h2>
+
+            <p>so far, we've discussed computation vs communication (data transfer) time, and fast vs slow connections, without really putting any numbers on them. while our discussion so far has been qualitative in this regard, it's worth taking a segue to look at how the time is divided between computation and communication, and how connection bandwidth might impact overall performance. we'll cover the case of a simplified ffn layer forward pass using tensor parallelism over 2 devices; the same analysis can be extended to other scenarios.</p>
+
+            <h3>setup</h3>
+
+            <ul>
+                <li><b>hardware</b>: 2x H100s (SXM)</li>
+                <li><b>computation task</b>: 2 matrix multiplications; an up-projection followed by a down-projection (FFN layer)</li>
+                <li><b>dimensions</b>: model_dim = 2048; hidden_dim = 8192</li>
+                <li><b>data type</b>: bfloat16</li>
+                <li><b>batch_size</b>: 8</li>
+                <li><b>sequence_length</b>: 16384 (16k tokens)</li>
+                <li><b>gpu interconnects compared</b>: NVLink, PCIe, Ethernet</li>
+            </ul>
+
+            <p>the total time is split between three parts: data movement within each device, communication across devices, and computation. the data movement time depends on how much data we want to move, and happens at 2 stages: the initial data movement from HBM (high bandwidth memory) to streaming multiprocessors (SMs) for computation, and later when the partial results are reduced across devices via an all-reduce primitive. the computation time will be utilized in doing the actual mat-mul operations on the devices in parallel. we'll simply add the three up, which is an upper bound: in practice, loading data from HBM partly overlaps with computation inside a kernel.</p>
+
+            <p>we'll use the benchmarks from the <a href="https://resources.nvidia.com/en-us-gpu-resources/h100-datasheet-24306" target="_blank" rel="noopener">official H100 specsheet</a>.</p>
+
+            <h3>memory operation: per device data movement</h3>
+
+            <p>this stage doesn't involve inter-device communication and simply loads the tensors for computation. for simplification, we assume no caching or kernel fusion - both of which are techniques to reduce the data movements, which end up being the bottlenecks at large sequence lengths - and we ignore the activation function between the two projections. these operations happen on all devices in parallel, so it suffices to calculate per device time spent on this.</p>
+
+            <p>total data size = distributed model weights + data tensors (input, intermediate, final)</p>
+
+            <p>distributed model weights = 2 * model_dim * hidden_dim / num_devices</p>
+
+            <p>data tensors = input tensor + 2 * intermediate tensor (once written, once read) + output tensor<br>
+            data tensors = (batch_size * seq_len * model_dim) + 2 * (batch_size * seq_len * hidden_dim / num_devices) + (batch_size * seq_len * model_dim)<br>
+            data tensors = (2 * batch_size * seq_len) * (model_dim + (hidden_dim / num_devices))</p>
+
+            <p>filling in the values for our setup,<br>
+            total data values = (2048 * 8192) + ((2 * 8 * 16384) * (2048 + 4096)) =~ 1.63B</p>
+
+            <p>total data size for bfloat16 (2 bytes) = 1.63B values * 2 bytes = <code>3.25 GB</code></p>
+
+            <p>now, the memory bandwidth for H100 SXM is <code>3.35 TB/s</code> which means the time spent in data movement from HBM to SMs = <code>0.97 ms</code>.</p>
+
+            <h3>communication: the all-reduce operation</h3>
+
+            <p>this is the inter-device communication stage at the end, and the type of interconnect plays a huge role in the time spent here. the data movement will involve moving the partial sum tensors, each containing batch_size * seq_len * model_dim = 8 * 16384 * 2048 =~ 268M values, or <code>0.54 GB</code> in bfloat16. when there are multiple devices, and depending on the topology, the time depends on the algorithm (ring / tree) used by the communications library. for a ring all-reduce, each device sends 2 * (n - 1) / n times the tensor size, which for our n = 2 devices is exactly one tensor size: <code>0.54 GB</code> sent (and the same received) per device.</p>
+
+            <p>the H100 specsheet quotes bidirectional bandwidths of <code>900 GB/s</code> for NVLink and <code>128 GB/s</code> for PCIe Gen-5. since each device sends and receives at the same time, the relevant figure is the per-direction bandwidth: <code>450 GB/s</code> and <code>64 GB/s</code> respectively. this makes the time taken for each of these interconnects = <code>1.19 ms</code> and <code>8.39 ms</code> respectively: clearly demonstrating the importance of higher bandwidth connections for tensor parallelism. furthermore, assuming an Ethernet bandwidth of <code>25 GB/s</code> per direction (200 GbE, common for HPC clusters), the time spent on this stage becomes <code>21.5 ms</code> making it prohibitively slow. note that these are best-case numbers: real collectives typically reach only a fraction of the peak bandwidth.</p>
+
+            <h3>compute operations: the matrix multiplications</h3>
+
+            <p>the number of operations are measured in FLOPs (floating point operations). for each device, we have 2 matrix multiplications: a model_dim to hidden_dim / num_devices projection, followed by a hidden_dim / num_devices to model_dim projection. number of flops for a matrix multiplication = 2 * input_dim for each element of output tensor.</p>
+
+            <p>in our case, the up-projection has hidden_dim / num_devices output elements per token, each costing 2 * model_dim flops, and the down-projection has model_dim output elements per token, each costing 2 * hidden_dim / num_devices flops:</p>
+
+            <p>flops per token = (2 * model_dim * hidden_dim / num_devices) + (2 * (hidden_dim / num_devices) * model_dim)<br>
+            flops per token = 4 * model_dim * hidden_dim / num_devices = 4 * 2048 * 4096 =~ 33.6M<br>
+            total flops = batch_size * seq_len * flops per token<br>
+            total flops = 8 * 16384 * 33.6M =~ <code>4.4 teraflops</code></p>
+
+            <p>for the bfloat16 tensor core, the H100 SXM device has a peak compute power of <code>989 teraflops / s</code> for dense matrices (the 1979 teraflops / s on the specsheet assumes sparsity, which doesn't apply here), which makes the total compute time = <code>4.45 ms</code>. real kernels typically reach only 50-70% of peak, so expect somewhat more in practice.</p>
+
+            <h3>putting it together</h3>
+
+            <div class="table-container" style="overflow-x: auto; margin: 24px 0;">
+                <table style="width: 100%; border-collapse: collapse; font-family: var(--font-mono); font-size: 0.9rem; text-align: left;">
+                    <thead>
+                        <tr style="border-bottom: 1px solid var(--border-subtle); color: var(--text-secondary);">
+                            <th style="padding: 12px 16px;">interconnect</th>
+                            <th style="padding: 12px 16px;">data movement</th>
+                            <th style="padding: 12px 16px;">all-reduce</th>
+                            <th style="padding: 12px 16px;">compute</th>
+                            <th style="padding: 12px 16px;">total</th>
+                            <th style="padding: 12px 16px;">communication share</th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                        <tr style="border-bottom: 1px solid var(--border-subtle);">
+                            <td style="padding: 12px 16px; color: var(--text-primary);">NVLink</td>
+                            <td style="padding: 12px 16px;">0.97 ms</td>
+                            <td style="padding: 12px 16px;">1.19 ms</td>
+                            <td style="padding: 12px 16px;">4.45 ms</td>
+                            <td style="padding: 12px 16px;">6.6 ms</td>
+                            <td style="padding: 12px 16px;">~18%</td>
+                        </tr>
+                        <tr style="border-bottom: 1px solid var(--border-subtle);">
+                            <td style="padding: 12px 16px; color: var(--text-primary);">PCIe Gen-5</td>
+                            <td style="padding: 12px 16px;">0.97 ms</td>
+                            <td style="padding: 12px 16px;">8.39 ms</td>
+                            <td style="padding: 12px 16px;">4.45 ms</td>
+                            <td style="padding: 12px 16px;">13.8 ms</td>
+                            <td style="padding: 12px 16px;">~61%</td>
+                        </tr>
+                        <tr>
+                            <td style="padding: 12px 16px; color: var(--text-primary);">Ethernet</td>
+                            <td style="padding: 12px 16px;">0.97 ms</td>
+                            <td style="padding: 12px 16px;">21.5 ms</td>
+                            <td style="padding: 12px 16px;">4.45 ms</td>
+                            <td style="padding: 12px 16px;">26.9 ms</td>
+                            <td style="padding: 12px 16px;">~80%</td>
+                        </tr>
+                    </tbody>
+                </table>
+            </div>
+
+            <p>on NVLink, communication is a minor cost; on PCIe it is already the largest single component, and on Ethernet it dominates the layer. worth remembering that the all-reduce sits on the critical path in tensor parallelism: the next layer needs its result, so unlike in data parallelism, this time is largely not hidden behind computation.</p>
+
+            <h3>interactive tensor parallelism calculator</h3>
+            <p>explore how batch size, sequence length, model dimensions, and interconnect bandwidth impact the layer execution time and communication share in real time.</p>
+
+            <div style="background: var(--bg-surface); border: 1px solid var(--border-subtle); border-radius: 14px; padding: 24px; margin-top: 24px; font-family: var(--font-sans);">
+                <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 16px; margin-bottom: 24px;">
+                    <div>
+                        <label style="display: block; font-family: var(--font-mono); font-size: 0.75rem; color: var(--text-secondary); text-transform: uppercase; margin-bottom: 6px;">batch size</label>
+                        <input type="number" id="calc-batch" value="8" min="1" max="128" style="width: 100%; background: var(--bg-base); border: 1px solid var(--border-subtle); border-radius: 8px; padding: 10px 12px; color: var(--text-primary); font-family: var(--font-mono); font-size: 0.9rem;">
+                    </div>
+                    <div>
+                        <label style="display: block; font-family: var(--font-mono); font-size: 0.75rem; color: var(--text-secondary); text-transform: uppercase; margin-bottom: 6px;">sequence length</label>
+                        <input type="number" id="calc-seq" value="16384" min="256" max="131072" step="256" style="width: 100%; background: var(--bg-base); border: 1px solid var(--border-subtle); border-radius: 8px; padding: 10px 12px; color: var(--text-primary); font-family: var(--font-mono); font-size: 0.9rem;">
+                    </div>
+                    <div>
+                        <label style="display: block; font-family: var(--font-mono); font-size: 0.75rem; color: var(--text-secondary); text-transform: uppercase; margin-bottom: 6px;">model dim</label>
+                        <input type="number" id="calc-model-dim" value="2048" min="512" max="16384" step="256" style="width: 100%; background: var(--bg-base); border: 1px solid var(--border-subtle); border-radius: 8px; padding: 10px 12px; color: var(--text-primary); font-family: var(--font-mono); font-size: 0.9rem;">
+                    </div>
+                    <div>
+                        <label style="display: block; font-family: var(--font-mono); font-size: 0.75rem; color: var(--text-secondary); text-transform: uppercase; margin-bottom: 6px;">hidden dim</label>
+                        <input type="number" id="calc-hidden-dim" value="8192" min="1024" max="65536" step="512" style="width: 100%; background: var(--bg-base); border: 1px solid var(--border-subtle); border-radius: 8px; padding: 10px 12px; color: var(--text-primary); font-family: var(--font-mono); font-size: 0.9rem;">
+                    </div>
+                    <div>
+                        <label style="display: block; font-family: var(--font-mono); font-size: 0.75rem; color: var(--text-secondary); text-transform: uppercase; margin-bottom: 6px;">interconnect</label>
+                        <select id="calc-interconnect" style="width: 100%; background: var(--bg-base); border: 1px solid var(--border-subtle); border-radius: 8px; padding: 10px 12px; color: var(--text-primary); font-family: var(--font-mono); font-size: 0.9rem;">
+                            <option value="450">NVLink (450 GB/s per dir)</option>
+                            <option value="64">PCIe Gen-5 (64 GB/s per dir)</option>
+                            <option value="25">Ethernet 200GbE (25 GB/s per dir)</option>
+                        </select>
+                    </div>
+                </div>
+
+                <div style="background: var(--bg-base); border: 1px solid var(--border-subtle); border-radius: 10px; padding: 20px; font-family: var(--font-mono);">
+                    <div style="font-size: 0.75rem; text-transform: uppercase; letter-spacing: 0.08em; color: var(--text-secondary); margin-bottom: 14px;">real-time benchmark breakdown (tp = 2 devices)</div>
+                    <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 16px;">
+                        <div>
+                            <div style="font-size: 0.8rem; color: var(--text-secondary);">memory hbm move</div>
+                            <div id="res-mem" style="font-size: 1.2rem; font-weight: 600; color: var(--text-primary); margin-top: 4px;">0.97 ms <span style="font-size: 0.85rem; font-weight: 400; color: var(--text-secondary);" id="res-mem-pct">(15%)</span></div>
+                        </div>
+                        <div>
+                            <div style="font-size: 0.8rem; color: var(--text-secondary);">all-reduce comm</div>
+                            <div id="res-comm" style="font-size: 1.2rem; font-weight: 600; color: var(--accent); margin-top: 4px;">1.19 ms <span style="font-size: 0.85rem; font-weight: 400; color: var(--text-secondary);" id="res-comm-pct">(18%)</span></div>
+                        </div>
+                        <div>
+                            <div style="font-size: 0.8rem; color: var(--text-secondary);">tensor compute</div>
+                            <div id="res-comp" style="font-size: 1.2rem; font-weight: 600; color: var(--text-primary); margin-top: 4px;">4.45 ms <span style="font-size: 0.85rem; font-weight: 400; color: var(--text-secondary);" id="res-comp-pct">(67%)</span></div>
+                        </div>
+                        <div>
+                            <div style="font-size: 0.8rem; color: var(--text-secondary);">total layer time</div>
+                            <div id="res-total" style="font-size: 1.25rem; font-weight: 700; color: var(--accent); margin-top: 4px;">6.6 ms</div>
+                        </div>
+                    </div>
+                </div>
+            </div>
+        </section>
     </div>
 
     <script>
@@ -2277,6 +2431,59 @@
             const scrolled = height > 0 ? (winScroll / height) * 100 : 0;
             document.getElementById('readingProgress').style.width = scrolled + '%';
         });
+
+        // Interactive TP Calculator Logic
+        function updateCalculator() {
+            const batch = parseFloat(document.getElementById('calc-batch').value) || 8;
+            const seq = parseFloat(document.getElementById('calc-seq').value) || 16384;
+            const modelDim = parseFloat(document.getElementById('calc-model-dim').value) || 2048;
+            const hiddenDim = parseFloat(document.getElementById('calc-hidden-dim').value) || 8192;
+            const bw = parseFloat(document.getElementById('calc-interconnect').value) || 450; // GB/s per dir
+
+            const numDevices = 2;
+
+            // 1. Memory HBM data size in bytes (bfloat16 = 2 bytes)
+            // weights: 2 * model_dim * hidden_dim / num_devices
+            const weightValues = (2 * modelDim * hiddenDim) / numDevices;
+            // data tensors: (2 * batch * seq) * (model_dim + hidden_dim / num_devices)
+            const dataValues = (2 * batch * seq) * (modelDim + (hiddenDim / numDevices));
+            const totalBytes = (weightValues + dataValues) * 2; // 2 bytes per bfloat16
+            const hbmBwTB = 3.35 * 1e12; // bytes per second
+            const memTimeMs = (totalBytes / hbmBwTB) * 1000;
+
+            // 2. All-reduce communication time
+            // tensor size = batch * seq * model_dim values in bfloat16 = batch * seq * model_dim * 2 bytes
+            const commBytes = batch * seq * modelDim * 2;
+            const commBwBytes = bw * 1e9; // bytes per second per direction
+            const commTimeMs = (commBytes / commBwBytes) * 1000;
+
+            // 3. Compute time (H100 SXM bfloat16 dense tensor core peak = 989 TFLOPS = 989 * 10^12 FLOP/s, efficiency factor ~0.7 or raw peak)
+            // Let's use peak 989 TFLOPS (or effective peak ~500 TFLOPS for typical utilization)
+            // In the article: 4.4 teraflops for batch=8, seq=16384, model=2048, hidden=8192 -> 4.4e12 FLOPs
+            // Formula: flops per token = 4 * model_dim * hidden_dim / num_devices (Wait, num_devices is dividing hidden_dim? Let's check formula: 4 * model_dim * (hidden_dim / num_devices))
+            const flopsPerToken = 4 * modelDim * (hiddenDim / numDevices);
+            const totalFlops = batch * seq * flopsPerToken;
+            const h100FlopsPerSec = 989 * 1e12 * 1.0; // assuming 100% of peak in real kernel
+            const compTimeMs = (totalFlops / h100FlopsPerSec) * 1000;
+
+            const totalTimeMs = memTimeMs + commTimeMs + compTimeMs;
+
+            const memPct = ((memTimeMs / totalTimeMs) * 100).toFixed(0);
+            const commPct = ((commTimeMs / totalTimeMs) * 100).toFixed(0);
+            const compPct = ((compTimeMs / totalTimeMs) * 100).toFixed(0);
+
+            document.getElementById('res-mem').innerHTML = memTimeMs.toFixed(2) + ` ms <span style="font-size: 0.85rem; font-weight: 400; color: var(--text-secondary);" id="res-mem-pct">(${memPct}%)</span>`;
+            document.getElementById('res-comm').innerHTML = commTimeMs.toFixed(2) + ` ms <span style="font-size: 0.85rem; font-weight: 400; color: var(--text-secondary);" id="res-comm-pct">(${commPct}%)</span>`;
+            document.getElementById('res-comp').innerHTML = compTimeMs.toFixed(2) + ` ms <span style="font-size: 0.85rem; font-weight: 400; color: var(--text-secondary);" id="res-comp-pct">(${compPct}%)</span>`;
+            document.getElementById('res-total').textContent = totalTimeMs.toFixed(2) + ' ms';
+        }
+
+        ['calc-batch', 'calc-seq', 'calc-model-dim', 'calc-hidden-dim', 'calc-interconnect'].forEach(id => {
+            document.getElementById(id).addEventListener('input', updateCalculator);
+            document.getElementById(id).addEventListener('change', updateCalculator);
+        });
+
+        updateCalculator();
     </script>
 </body>
 </html>

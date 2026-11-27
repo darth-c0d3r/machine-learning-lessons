@@ -169,3 +169,69 @@ in summary, the rule is to put the most communication-hungry strategy on the fas
 - data parallelism (dp): replicates (or shards) the model across multiple such groups, and syncs gradients once per step.
 
 the total number of gpus is tp × pp × dp. for example, tp=8, pp=16 and dp=4 gives 512 gpus. note that 3d is the classic baseline: frontier models often add further dimensions such as expert parallelism and sequence/context parallelism, which we will cover later.
+
+## case study: tensor parallelism by the numbers
+
+so far, we've discussed computation vs communication (data transfer) time, and fast vs slow connections, without really putting any numbers on them. while our discussion so far has been qualitative in this regard, it's worth taking a segue to look at how the time is divided between computation and communication, and how connection bandwidth might impact overall performance. we'll cover the case of a simplified ffn layer forward pass using tensor parallelism over 2 devices; the same analysis can be extended to other scenarios.
+
+### setup
+
+- hardware: 2x h100s (sxm)
+- computation task: 2 matrix multiplications; an up-projection followed by a down-projection (ffn layer)
+- dimensions: model_dim = 2048; hidden_dim = 8192
+- data type: bfloat16
+- batch_size: 8
+- sequence_length: 16384 (16k tokens)
+- gpu interconnects compared: nvlink, pcie, ethernet
+
+the total time is split between three parts: data movement within each device, communication across devices, and computation. the data movement time depends on how much data we want to move, and happens at 2 stages: the initial data movement from hbm (high bandwidth memory) to streaming multiprocessors (sms) for computation, and later when the partial results are reduced across devices via an all-reduce primitive. the computation time will be utilized in doing the actual mat-mul operations on the devices in parallel. we'll simply add the three up, which is an upper bound: in practice, loading data from hbm partly overlaps with computation inside a kernel.
+
+we'll use the benchmarks from the [official h100 specsheet](https://resources.nvidia.com/en-us-gpu-resources/h100-datasheet-24306).
+
+### memory operation: per device data movement
+
+this stage doesn't involve inter-device communication and simply loads the tensors for computation. for simplification, we assume no caching or kernel fusion - both of which are techniques to reduce the data movements, which end up being the bottlenecks at large sequence lengths - and we ignore the activation function between the two projections. these operations happen on all devices in parallel, so it suffices to calculate per device time spent on this.
+
+total data size = distributed model weights + data tensors (input, intermediate, final)
+
+distributed model weights = 2 * model_dim * hidden_dim / num_devices
+
+data tensors = input tensor + 2 * intermediate tensor (once written, once read) + output tensor
+data tensors = (batch_size * seq_len * model_dim) + 2 * (batch_size * seq_len * hidden_dim / num_devices) + (batch_size * seq_len * model_dim)
+data tensors = (2 * batch_size * seq_len) * (model_dim + (hidden_dim / num_devices))
+
+filling in the values for our setup,
+total data values = (2048 * 8192) + ((2 * 8 * 16384) * (2048 + 4096)) =~ 1.63B
+
+total data size for bfloat16 (2 bytes) = 1.63B values * 2 bytes = `3.25 GB`
+
+now, the memory bandwidth for h100 sxm is `3.35 TB/s` which means the time spent in data movement from hbm to sms = `0.97 ms`.
+
+### communication: the all-reduce operation
+
+this is the inter-device communication stage at the end, and the type of interconnect plays a huge role in the time spent here. the data movement will involve moving the partial sum tensors, each containing batch_size * seq_len * model_dim = 8 * 16384 * 2048 =~ 268M values, or `0.54 GB` in bfloat16. when there are multiple devices, and depending on the topology, the time depends on the algorithm (ring / tree) used by the communications library. for a ring all-reduce, each device sends 2 * (n - 1) / n times the tensor size, which for our n = 2 devices is exactly one tensor size: `0.54 GB` sent (and the same received) per device.
+
+the h100 specsheet quotes bidirectional bandwidths of `900 GB/s` for nvlink and `128 GB/s` for pcie gen-5. since each device sends and receives at the same time, the relevant figure is the per-direction bandwidth: `450 GB/s` and `64 GB/s` respectively. this makes the time taken for each of these interconnects = `1.19 ms` and `8.39 ms` respectively: clearly demonstrating the importance of higher bandwidth connections for tensor parallelism. furthermore, assuming an ethernet bandwidth of `25 GB/s` per direction (200 GbE, common for hpc clusters), the time spent on this stage becomes `21.5 ms` making it prohibitively slow. note that these are best-case numbers: real collectives typically reach only a fraction of the peak bandwidth.
+
+### compute operations: the matrix multiplications
+
+the number of operations are measured in FLOPs (floating point operations). for each device, we have 2 matrix multiplications: a model_dim to hidden_dim / num_devices projection, followed by a hidden_dim / num_devices to model_dim projection. number of flops for a matrix multiplication = 2 * input_dim for each element of output tensor.
+
+in our case, the up-projection has hidden_dim / num_devices output elements per token, each costing 2 * model_dim flops, and the down-projection has model_dim output elements per token, each costing 2 * hidden_dim / num_devices flops:
+
+flops per token = (2 * model_dim * hidden_dim / num_devices) + (2 * (hidden_dim / num_devices) * model_dim)
+flops per token = 4 * model_dim * hidden_dim / num_devices = 4 * 2048 * 4096 =~ 33.6M
+total flops = batch_size * seq_len * flops per token
+total flops = 8 * 16384 * 33.6M =~ `4.4 teraflops`
+
+for the bfloat16 tensor core, the h100 sxm device has a peak compute power of `989 teraflops / s` for dense matrices (the 1979 teraflops / s on the specsheet assumes sparsity, which doesn't apply here), which makes the total compute time = `4.45 ms`. real kernels typically reach only 50-70% of peak, so expect somewhat more in practice.
+
+### putting it together
+
+| interconnect | data movement | all-reduce | compute | total | communication share |
+|---|---|---|---|---|---|
+| nvlink | 0.97 ms | 1.19 ms | 4.45 ms | 6.6 ms | ~18% |
+| pcie gen-5 | 0.97 ms | 8.39 ms | 4.45 ms | 13.8 ms | ~61% |
+| ethernet | 0.97 ms | 21.5 ms | 4.45 ms | 26.9 ms | ~80% |
+
+on nvlink, communication is a minor cost; on pcie it is already the largest single component, and on ethernet it dominates the layer. worth remembering that the all-reduce sits on the critical path in tensor parallelism: the next layer needs its result, so unlike in data parallelism, this time is largely not hidden behind computation.
