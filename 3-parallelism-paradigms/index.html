@@ -2441,244 +2441,244 @@
 
             <p>finally, the stages should be load balanced, since the slowest stage sets the pace of the whole pipeline. layers are therefore not always divided equally: the first stage also holds the embedding and the last stage holds the language modeling head and sampling, so these stages are often assigned fewer transformer layers to compensate.</p>
 
-<div class="ip">
-  <style>
-    .ip { background: var(--bg-surface); border: 1px solid var(--border-subtle); border-radius: 14px; padding: 24px; font-family: var(--font-sans); color: var(--text-primary); }
-    .ip-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 16px; }
-    .ip-title { font-size: 13px; letter-spacing: .08em; text-transform: uppercase; color: var(--text-secondary); }
-    .ip-title b { color: var(--accent); font-weight: 600; }
-    .ip-reload { font-family: var(--font-mono); font-size: 11px; letter-spacing: .06em; text-transform: uppercase; color: var(--accent); background: var(--accent-glow); border: 1px solid var(--accent); border-radius: 8px; padding: 6px 12px; cursor: pointer; flex-shrink: 0; transition: opacity .2s; }
-    .ip-reload:hover { opacity: .8; }
-    .ip-reload:active { opacity: .6; }
-    .ip-panel { background: var(--bg-base); border: 1px solid var(--border-subtle); border-radius: 10px; padding: 16px; }
-    .ip-panel svg { width: 100%; height: auto; display: block; }
+            <div class="ip">
+              <style>
+                .ip { background: var(--bg-surface); border: 1px solid var(--border-subtle); border-radius: 14px; padding: 24px; font-family: var(--font-sans); color: var(--text-primary); }
+                .ip-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 16px; }
+                .ip-title { font-size: 13px; letter-spacing: .08em; text-transform: uppercase; color: var(--text-secondary); }
+                .ip-title b { color: var(--accent); font-weight: 600; }
+                .ip-reload { font-family: var(--font-mono); font-size: 11px; letter-spacing: .06em; text-transform: uppercase; color: var(--accent); background: var(--accent-glow); border: 1px solid var(--accent); border-radius: 8px; padding: 6px 12px; cursor: pointer; flex-shrink: 0; transition: opacity .2s; }
+                .ip-reload:hover { opacity: .8; }
+                .ip-reload:active { opacity: .6; }
+                .ip-panel { background: var(--bg-base); border: 1px solid var(--border-subtle); border-radius: 10px; padding: 16px; }
+                .ip-panel svg { width: 100%; height: auto; display: block; }
 
-    .ip-node { fill: var(--bg-surface); stroke: var(--border-subtle); stroke-width: 1; transition: stroke .25s; }
-    .ip-node.on { stroke: var(--accent); }
-    .ip-chip { fill: var(--accent-glow); stroke: var(--accent); stroke-width: 1.2; }
-    .ip-chip.d { fill: var(--bg-surface); }
-    .ip-kv { fill: none; stroke: var(--text-secondary); stroke-width: 1; stroke-dasharray: 3 3; }
-    .ip-name { font-family: var(--font-mono); font-size: 17px; font-weight: 600; fill: var(--text-primary); text-anchor: middle; }
-    .ip-name.g { fill: var(--accent); }
-    .ip-cap { font-family: var(--font-mono); font-size: 13px; fill: var(--text-secondary); text-anchor: middle; }
-    .ip-cap.g { fill: var(--accent); }
-    .ip-cap.l { text-anchor: start; }
-    .ip-cap.r { text-anchor: end; }
-    .ip-cap.s { font-size: 11px; }
-    .ip-pp { stroke: var(--accent); stroke-width: 1.5; fill: none; stroke-dasharray: 5 4; animation: ip-flow 1s linear infinite; }
-    .ip-lp { stroke: var(--text-secondary); stroke-width: 1.5; fill: none; stroke-dasharray: 5 4; animation: ip-flow 1s linear infinite; }
-    .ip-head-g { fill: var(--accent); }
-    .ip-head-s { fill: var(--text-secondary); }
-    @keyframes ip-flow { to { stroke-dashoffset: -9; } }
+                .ip-node { fill: var(--bg-surface); stroke: var(--border-subtle); stroke-width: 1; transition: stroke .25s; }
+                .ip-node.on { stroke: var(--accent); }
+                .ip-chip { fill: var(--accent-glow); stroke: var(--accent); stroke-width: 1.2; }
+                .ip-chip.d { fill: var(--bg-surface); }
+                .ip-kv { fill: none; stroke: var(--text-secondary); stroke-width: 1; stroke-dasharray: 3 3; }
+                .ip-name { font-family: var(--font-mono); font-size: 17px; font-weight: 600; fill: var(--text-primary); text-anchor: middle; }
+                .ip-name.g { fill: var(--accent); }
+                .ip-cap { font-family: var(--font-mono); font-size: 13px; fill: var(--text-secondary); text-anchor: middle; }
+                .ip-cap.g { fill: var(--accent); }
+                .ip-cap.l { text-anchor: start; }
+                .ip-cap.r { text-anchor: end; }
+                .ip-cap.s { font-size: 11px; }
+                .ip-pp { stroke: var(--accent); stroke-width: 1.5; fill: none; stroke-dasharray: 5 4; animation: ip-flow 1s linear infinite; }
+                .ip-lp { stroke: var(--text-secondary); stroke-width: 1.5; fill: none; stroke-dasharray: 5 4; animation: ip-flow 1s linear infinite; }
+                .ip-head-g { fill: var(--accent); }
+                .ip-head-s { fill: var(--text-secondary); }
+                @keyframes ip-flow { to { stroke-dashoffset: -9; } }
 
-    .ip-legend { display: flex; gap: 18px; flex-wrap: wrap; margin-top: 14px; font-family: var(--font-mono); font-size: 10px; color: var(--text-secondary); }
-    .ip-legend i { display: inline-block; width: 14px; height: 9px; border-radius: 2px; margin-right: 6px; vertical-align: -1px; }
-    .ip-legend .lg { background: var(--accent-glow); border: 1px solid var(--accent); }
-    .ip-legend .ls { border: 1px solid var(--accent); }
-    .ip-legend .lp { border-top: 2px dashed var(--accent); height: 0; }
-    .ip-legend .ld { border-top: 2px dashed var(--text-secondary); height: 0; }
-  </style>
+                .ip-legend { display: flex; gap: 18px; flex-wrap: wrap; margin-top: 14px; font-family: var(--font-mono); font-size: 10px; color: var(--text-secondary); }
+                .ip-legend i { display: inline-block; width: 14px; height: 9px; border-radius: 2px; margin-right: 6px; vertical-align: -1px; }
+                .ip-legend .lg { background: var(--accent-glow); border: 1px solid var(--accent); }
+                .ip-legend .ls { border: 1px solid var(--accent); }
+                .ip-legend .lp { border-top: 2px dashed var(--accent); height: 0; }
+                .ip-legend .ld { border-top: 2px dashed var(--text-secondary); height: 0; }
+              </style>
 
-  <div class="ip-head">
-    <div class="ip-title"><b>pipeline inference</b> &nbsp;·&nbsp; queue + looped decode &nbsp;·&nbsp; p = 4</div>
-    <button class="ip-reload" type="button">↻ reload</button>
-  </div>
+              <div class="ip-head">
+                <div class="ip-title"><b>pipeline inference</b> &nbsp;·&nbsp; queue + looped decode &nbsp;·&nbsp; p = 4</div>
+                <button class="ip-reload" type="button">↻ reload</button>
+              </div>
 
-  <div class="ip-panel">
-    <svg viewBox="0 0 900 450" xmlns="http://www.w3.org/2000/svg">
-      <defs>
-        <marker id="ip-mk-g" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path class="ip-head-g" d="M0 0L10 5L0 10z"/></marker>
-        <marker id="ip-mk-s" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path class="ip-head-s" d="M0 0L10 5L0 10z"/></marker>
-      </defs>
+              <div class="ip-panel">
+                <svg viewBox="0 0 900 450" xmlns="http://www.w3.org/2000/svg">
+                  <defs>
+                    <marker id="ip-mk-g" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path class="ip-head-g" d="M0 0L10 5L0 10z"/></marker>
+                    <marker id="ip-mk-s" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path class="ip-head-s" d="M0 0L10 5L0 10z"/></marker>
+                  </defs>
 
-      <!-- top caption + step counter -->
-      <text class="ip-cap s g l ip-step" x="14" y="26">step 0</text>
-      <text class="ip-cap g" x="450" y="26">queue → device-0 → … → device-(p−1) → sample → back to device-0</text>
+                  <!-- top caption + step counter -->
+                  <text class="ip-cap s g l ip-step" x="14" y="26">step 0</text>
+                  <text class="ip-cap g" x="450" y="26">queue → device-0 → … → device-(p−1) → sample → back to device-0</text>
 
-      <!-- request queue -->
-      <text class="ip-cap" x="60" y="92">request queue</text>
-      <rect class="ip-node" x="10" y="100" width="100" height="130" rx="8"/>
+                  <!-- request queue -->
+                  <text class="ip-cap" x="60" y="92">request queue</text>
+                  <rect class="ip-node" x="10" y="100" width="100" height="130" rx="8"/>
 
-      <line class="ip-pp" x1="114" y1="141" x2="166" y2="141" marker-end="url(#ip-mk-g)"/>
+                  <line class="ip-pp" x1="114" y1="141" x2="166" y2="141" marker-end="url(#ip-mk-g)"/>
 
-      <!-- stages -->
-      <rect class="ip-node ip-stage" x="170" y="100" width="140" height="130" rx="8"/>
-      <text class="ip-cap" x="240" y="120">stage 0</text>
-      <rect class="ip-kv" x="188" y="164" width="104" height="44" rx="6"/>
-      <text class="ip-cap s" x="240" y="190">kv cache</text>
-      <text class="ip-cap s" x="240" y="223">embed + layers</text>
+                  <!-- stages -->
+                  <rect class="ip-node ip-stage" x="170" y="100" width="140" height="130" rx="8"/>
+                  <text class="ip-cap" x="240" y="120">stage 0</text>
+                  <rect class="ip-kv" x="188" y="164" width="104" height="44" rx="6"/>
+                  <text class="ip-cap s" x="240" y="190">kv cache</text>
+                  <text class="ip-cap s" x="240" y="223">embed + layers</text>
 
-      <rect class="ip-node ip-stage" x="340" y="100" width="140" height="130" rx="8"/>
-      <text class="ip-cap" x="410" y="120">stage 1</text>
-      <rect class="ip-kv" x="358" y="164" width="104" height="44" rx="6"/>
-      <text class="ip-cap s" x="410" y="190">kv cache</text>
-      <text class="ip-cap s" x="410" y="223">layers</text>
+                  <rect class="ip-node ip-stage" x="340" y="100" width="140" height="130" rx="8"/>
+                  <text class="ip-cap" x="410" y="120">stage 1</text>
+                  <rect class="ip-kv" x="358" y="164" width="104" height="44" rx="6"/>
+                  <text class="ip-cap s" x="410" y="190">kv cache</text>
+                  <text class="ip-cap s" x="410" y="223">layers</text>
 
-      <rect class="ip-node ip-stage" x="510" y="100" width="140" height="130" rx="8"/>
-      <text class="ip-cap" x="580" y="120">stage 2</text>
-      <rect class="ip-kv" x="528" y="164" width="104" height="44" rx="6"/>
-      <text class="ip-cap s" x="580" y="190">kv cache</text>
-      <text class="ip-cap s" x="580" y="223">layers</text>
+                  <rect class="ip-node ip-stage" x="510" y="100" width="140" height="130" rx="8"/>
+                  <text class="ip-cap" x="580" y="120">stage 2</text>
+                  <rect class="ip-kv" x="528" y="164" width="104" height="44" rx="6"/>
+                  <text class="ip-cap s" x="580" y="190">kv cache</text>
+                  <text class="ip-cap s" x="580" y="223">layers</text>
 
-      <rect class="ip-node ip-stage" x="680" y="100" width="140" height="130" rx="8"/>
-      <text class="ip-cap" x="750" y="120">stage 3 = p−1</text>
-      <rect class="ip-kv" x="698" y="164" width="104" height="44" rx="6"/>
-      <text class="ip-cap s" x="750" y="190">kv cache</text>
-      <text class="ip-cap s" x="750" y="223">layers + lm head</text>
+                  <rect class="ip-node ip-stage" x="680" y="100" width="140" height="130" rx="8"/>
+                  <text class="ip-cap" x="750" y="120">stage 3 = p−1</text>
+                  <rect class="ip-kv" x="698" y="164" width="104" height="44" rx="6"/>
+                  <text class="ip-cap s" x="750" y="190">kv cache</text>
+                  <text class="ip-cap s" x="750" y="223">layers + lm head</text>
 
-      <line class="ip-pp" x1="314" y1="141" x2="336" y2="141" marker-end="url(#ip-mk-g)"/>
-      <line class="ip-pp" x1="484" y1="141" x2="506" y2="141" marker-end="url(#ip-mk-g)"/>
-      <line class="ip-pp" x1="654" y1="141" x2="676" y2="141" marker-end="url(#ip-mk-g)"/>
+                  <line class="ip-pp" x1="314" y1="141" x2="336" y2="141" marker-end="url(#ip-mk-g)"/>
+                  <line class="ip-pp" x1="484" y1="141" x2="506" y2="141" marker-end="url(#ip-mk-g)"/>
+                  <line class="ip-pp" x1="654" y1="141" x2="676" y2="141" marker-end="url(#ip-mk-g)"/>
 
-      <!-- exit -->
-      <line class="ip-pp" x1="750" y1="96" x2="750" y2="80" marker-end="url(#ip-mk-g)"/>
-      <text class="ip-cap s g r" x="690" y="66">finished → leaves ring</text>
+                  <!-- exit -->
+                  <line class="ip-pp" x1="750" y1="96" x2="750" y2="80" marker-end="url(#ip-mk-g)"/>
+                  <text class="ip-cap s g r" x="690" y="66">finished → leaves ring</text>
 
-      <!-- loopback -->
-      <path class="ip-lp" d="M 824 141 H 858 V 320 H 240 V 236" fill="none" marker-end="url(#ip-mk-s)"/>
-      <text class="ip-cap" x="550" y="354">sampled token → device-0 (priority: skips the queue)</text>
-      <text class="ip-cap s" x="550" y="374">decode step · only b × d activations cross a stage boundary</text>
+                  <!-- loopback -->
+                  <path class="ip-lp" d="M 824 141 H 858 V 320 H 240 V 236" fill="none" marker-end="url(#ip-mk-s)"/>
+                  <text class="ip-cap" x="550" y="354">sampled token → device-0 (priority: skips the queue)</text>
+                  <text class="ip-cap s" x="550" y="374">decode step · only b × d activations cross a stage boundary</text>
 
-      <!-- moving batches are drawn here -->
-      <g class="ip-layer"></g>
+                  <!-- moving batches are drawn here -->
+                  <g class="ip-layer"></g>
 
-      <!-- takeaway -->
-      <!-- <text class="ip-cap" x="450" y="410">all batches hop together: stage i → i+1, and stage p−1 → stage 0</text> -->
-      <!-- <text class="ip-name g" x="450" y="438">one batch per stage = no idle devices = no bubble</text> -->
-    </svg>
-  </div>
+                  <!-- takeaway -->
+                  <!-- <text class="ip-cap" x="450" y="410">all batches hop together: stage i → i+1, and stage p−1 → stage 0</text> -->
+                  <!-- <text class="ip-name g" x="450" y="438">one batch per stage = no idle devices = no bubble</text> -->
+                </svg>
+              </div>
 
-  <div class="ip-legend">
-    <span><i class="lg"></i>prefill pass (first pass, fills kv cache)</span>
-    <span><i class="ls"></i>decode pass (one new token)</span>
-    <span><i class="lp"></i>forward: stage → stage</span>
-    <span><i class="ld"></i>loopback: next-token input to device-0</span>
-  </div>
+              <div class="ip-legend">
+                <span><i class="lg"></i>prefill pass (first pass, fills kv cache)</span>
+                <span><i class="ls"></i>decode pass (one new token)</span>
+                <span><i class="lp"></i>forward: stage → stage</span>
+                <span><i class="ld"></i>loopback: next-token input to device-0</span>
+              </div>
 
-  <script>
-  (function () {
-    var root = (document.currentScript && document.currentScript.closest('.ip')) || document.querySelector('.ip');
-    var NS = 'http://www.w3.org/2000/svg';
-    var P = 4, MOVE = 800, HOLD = 1000, LAPS = 3;
-    var layer = root.querySelector('.ip-layer');
-    var stages = root.querySelectorAll('.ip-stage');
-    var stepEl = root.querySelector('.ip-step');
-    var btn = root.querySelector('.ip-reload');
+              <script>
+              (function () {
+                var root = (document.currentScript && document.currentScript.closest('.ip')) || document.querySelector('.ip');
+                var NS = 'http://www.w3.org/2000/svg';
+                var P = 4, MOVE = 800, HOLD = 1000, LAPS = 3;
+                var layer = root.querySelector('.ip-layer');
+                var stages = root.querySelectorAll('.ip-stage');
+                var stepEl = root.querySelector('.ip-step');
+                var btn = root.querySelector('.ip-reload');
 
-    function pos(i)  { return { x: 240 + 170 * i, y: 141 }; }
-    function qpos(i) { return { x: 60, y: 141 + 34 * i }; }
-    var EXIT = { x: 750, y: 62 };
-    function tr(p) { return 'translate(' + p.x + 'px,' + p.y + 'px)'; }
+                function pos(i)  { return { x: 240 + 170 * i, y: 141 }; }
+                function qpos(i) { return { x: 60, y: 141 + 34 * i }; }
+                var EXIT = { x: 750, y: 62 };
+                function tr(p) { return 'translate(' + p.x + 'px,' + p.y + 'px)'; }
 
-    var gen = 0, n, t, queue, ring;
+                var gen = 0, n, t, queue, ring;
 
-    // timeouts tied to a run; a reload bumps gen and cancels them all
-    function later(fn, ms) {
-      var g = gen;
-      setTimeout(function () { if (g === gen) fn(); }, ms);
-    }
+                // timeouts tied to a run; a reload bumps gen and cancels them all
+                function later(fn, ms) {
+                  var g = gen;
+                  setTimeout(function () { if (g === gen) fn(); }, ms);
+                }
 
-    function mk() {
-      var g = document.createElementNS(NS, 'g');
-      var r = document.createElementNS(NS, 'rect');
-      r.setAttribute('x', -36); r.setAttribute('y', -13);
-      r.setAttribute('width', 72); r.setAttribute('height', 26); r.setAttribute('rx', 4);
-      var tx = document.createElementNS(NS, 'text');
-      tx.setAttribute('class', 'ip-cap s g');
-      tx.setAttribute('y', 4);
-      g.appendChild(r); g.appendChild(tx);
-      layer.appendChild(g);
-      return { el: g, rect: r, text: tx, id: ++n, passes: 0 };
-    }
-    function setLabel(b, phase) {
-      b.text.textContent = 'b' + b.id + (phase === 'q' ? '' : '·' + phase);
-      b.rect.setAttribute('class', 'ip-chip' + (phase === 'dec' ? ' d' : ''));
-    }
-    function enqueue(idx, fade) {
-      var b = mk();
-      setLabel(b, 'q');
-      b.el.style.transform = tr(qpos(idx));
-      if (fade) b.el.animate([{ opacity: 0 }, { opacity: 1 }], { duration: MOVE, easing: 'ease-in' });
-      queue.push(b);
-    }
-    function move(b, from, to) {
-      b.el.style.transform = tr(to);
-      b.el.animate([{ transform: tr(from) }, { transform: tr(to) }], { duration: MOVE, easing: 'ease-in-out' });
-    }
-    function setActive() {
-      for (var i = 0; i < P; i++) stages[i].classList.toggle('on', !!ring[i]);
-    }
+                function mk() {
+                  var g = document.createElementNS(NS, 'g');
+                  var r = document.createElementNS(NS, 'rect');
+                  r.setAttribute('x', -36); r.setAttribute('y', -13);
+                  r.setAttribute('width', 72); r.setAttribute('height', 26); r.setAttribute('rx', 4);
+                  var tx = document.createElementNS(NS, 'text');
+                  tx.setAttribute('class', 'ip-cap s g');
+                  tx.setAttribute('y', 4);
+                  g.appendChild(r); g.appendChild(tx);
+                  layer.appendChild(g);
+                  return { el: g, rect: r, text: tx, id: ++n, passes: 0 };
+                }
+                function setLabel(b, phase) {
+                  b.text.textContent = 'b' + b.id + (phase === 'q' ? '' : '·' + phase);
+                  b.rect.setAttribute('class', 'ip-chip' + (phase === 'dec' ? ' d' : ''));
+                }
+                function enqueue(idx, fade) {
+                  var b = mk();
+                  setLabel(b, 'q');
+                  b.el.style.transform = tr(qpos(idx));
+                  if (fade) b.el.animate([{ opacity: 0 }, { opacity: 1 }], { duration: MOVE, easing: 'ease-in' });
+                  queue.push(b);
+                }
+                function move(b, from, to) {
+                  b.el.style.transform = tr(to);
+                  b.el.animate([{ transform: tr(from) }, { transform: tr(to) }], { duration: MOVE, easing: 'ease-in-out' });
+                }
+                function setActive() {
+                  for (var i = 0; i < P; i++) stages[i].classList.toggle('on', !!ring[i]);
+                }
 
-    function step() {
-      t++;
-      stepEl.textContent = 'step ' + t;
-      for (var s = 0; s < P; s++) stages[s].classList.remove('on');
+                function step() {
+                  t++;
+                  stepEl.textContent = 'step ' + t;
+                  for (var s = 0; s < P; s++) stages[s].classList.remove('on');
 
-      var nr = [null, null, null, null];
+                  var nr = [null, null, null, null];
 
-      // stages 0..p-2 hand off to the next stage
-      for (var i = P - 2; i >= 0; i--) {
-        var b = ring[i];
-        if (b) { nr[i + 1] = b; move(b, pos(i), pos(i + 1)); }
-      }
+                  // stages 0..p-2 hand off to the next stage
+                  for (var i = P - 2; i >= 0; i--) {
+                    var b = ring[i];
+                    if (b) { nr[i + 1] = b; move(b, pos(i), pos(i + 1)); }
+                  }
 
-      // last stage: sample, then either loop back or finish
-      var l = ring[P - 1];
-      if (l) {
-        l.passes++;
-        if (l.passes >= LAPS) {
-          l.el.style.transform = tr(EXIT);
-          var a = l.el.animate([
-            { transform: tr(pos(P - 1)), opacity: 1 },
-            { transform: tr(EXIT), opacity: 1, offset: 0.7 },
-            { transform: tr(EXIT), opacity: 0 }
-          ], { duration: MOVE, easing: 'ease-in-out' });
-          a.onfinish = (function (el) { return function () { el.remove(); }; })(l.el);
-        } else {
-          nr[0] = l;
-          setLabel(l, 'dec');
-          var A = pos(P - 1), B = { x: 858, y: 141 }, C = { x: 858, y: 320 }, D = { x: 240, y: 320 }, E = pos(0);
-          l.el.style.transform = tr(E);
-          l.el.animate([
-            { transform: tr(A), offset: 0 },
-            { transform: tr(B), offset: 0.10 },
-            { transform: tr(C), offset: 0.265 },
-            { transform: tr(D), offset: 0.835 },
-            { transform: tr(E), offset: 1 }
-          ], { duration: MOVE, easing: 'ease-in-out' });
-        }
-      }
+                  // last stage: sample, then either loop back or finish
+                  var l = ring[P - 1];
+                  if (l) {
+                    l.passes++;
+                    if (l.passes >= LAPS) {
+                      l.el.style.transform = tr(EXIT);
+                      var a = l.el.animate([
+                        { transform: tr(pos(P - 1)), opacity: 1 },
+                        { transform: tr(EXIT), opacity: 1, offset: 0.7 },
+                        { transform: tr(EXIT), opacity: 0 }
+                      ], { duration: MOVE, easing: 'ease-in-out' });
+                      a.onfinish = (function (el) { return function () { el.remove(); }; })(l.el);
+                    } else {
+                      nr[0] = l;
+                      setLabel(l, 'dec');
+                      var A = pos(P - 1), B = { x: 858, y: 141 }, C = { x: 858, y: 320 }, D = { x: 240, y: 320 }, E = pos(0);
+                      l.el.style.transform = tr(E);
+                      l.el.animate([
+                        { transform: tr(A), offset: 0 },
+                        { transform: tr(B), offset: 0.10 },
+                        { transform: tr(C), offset: 0.265 },
+                        { transform: tr(D), offset: 0.835 },
+                        { transform: tr(E), offset: 1 }
+                      ], { duration: MOVE, easing: 'ease-in-out' });
+                    }
+                  }
 
-      // stage 0 is free (nothing looped in): next queued batch enters for prefill
-      if (!nr[0] && queue.length) {
-        var q = queue.shift();
-        nr[0] = q;
-        setLabel(q, 'pre');
-        move(q, qpos(0), pos(0));
-        queue.forEach(function (b, i) { move(b, qpos(i + 1), qpos(i)); });
-        enqueue(2, true);
-      }
+                  // stage 0 is free (nothing looped in): next queued batch enters for prefill
+                  if (!nr[0] && queue.length) {
+                    var q = queue.shift();
+                    nr[0] = q;
+                    setLabel(q, 'pre');
+                    move(q, qpos(0), pos(0));
+                    queue.forEach(function (b, i) { move(b, qpos(i + 1), qpos(i)); });
+                    enqueue(2, true);
+                  }
 
-      ring = nr;
-      later(setActive, MOVE);
-      later(step, MOVE + HOLD);
-    }
+                  ring = nr;
+                  later(setActive, MOVE);
+                  later(step, MOVE + HOLD);
+                }
 
-    function start() {
-      gen++;                       // cancels any pending timeouts from the previous run
-      while (layer.firstChild) layer.removeChild(layer.firstChild);
-      for (var s = 0; s < P; s++) stages[s].classList.remove('on');
-      n = 0; t = 0; queue = []; ring = [null, null, null, null];
-      stepEl.textContent = 'step 0';
-      for (var i = 0; i < 3; i++) enqueue(i, false);
-      later(step, 800);
-    }
+                function start() {
+                  gen++;                       // cancels any pending timeouts from the previous run
+                  while (layer.firstChild) layer.removeChild(layer.firstChild);
+                  for (var s = 0; s < P; s++) stages[s].classList.remove('on');
+                  n = 0; t = 0; queue = []; ring = [null, null, null, null];
+                  stepEl.textContent = 'step 0';
+                  for (var i = 0; i < 3; i++) enqueue(i, false);
+                  later(step, 800);
+                }
 
-    btn.addEventListener('click', start);
-    start();
-  })();
-  </script>
-</div>
+                btn.addEventListener('click', start);
+                start();
+              })();
+              </script>
+            </div>
 
 
         </section>
