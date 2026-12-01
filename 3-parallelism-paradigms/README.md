@@ -235,3 +235,18 @@ for the bfloat16 tensor core, the h100 sxm device has a peak compute power of `9
 | ethernet | 0.97 ms | 21.5 ms | 4.45 ms | 26.9 ms | ~80% |
 
 on nvlink, communication is a minor cost; on pcie it is already the largest single component, and on ethernet it dominates the layer. worth remembering that the all-reduce sits on the critical path in tensor parallelism: the next layer needs its result, so unlike in data parallelism, this time is largely not hidden behind computation.
+
+## pipeline parallelism for inference
+
+both data and tensor parallelism have straightforward applications to inference: the former allows independent processing of batches, and the latter provides an abstracted form of a distributed model that works in a similar way as in training. the same is not true for pipeline parallelism, where much of the complexity in training comes from the careful scheduling of competing forward and backward passes. instead of a backward pass, we have potentially multiple forward passes over the model for auto-regressive generation, which warrants its own scheduling design.
+
+assume that we have batches of data queuing up for inference on a model distributed over a series of devices. inference starts from device-0, and as soon as a batch passes over the first device, we begin processing the next batch. this is quite similar to the forward pass during training, where a batch closely trails the batch that came before it over the series of devices. for a single-pass model, like a classifier, the inference task for a batch is done once it passes through all the devices.
+
+for an auto-regressive model, however, each pass only emits a single token, which must be fed back to device-0 to start the processing of the next token. the first pass for a batch is the prefill, which processes the entire prompt and fills the kv-cache; every later pass is a decode step that processes only the newly generated token. with a kv cache, only the batch of new tokens is sent back to device-0 (not the whole sequences), and each device keeps the kv cache for its own layers, so the cache never moves between devices. what crosses stage boundaries is a small activation tensor (about `b * d` values per decode step). this loop continues until a stopping condition is met (usually a max token count or the generation of an end token).
+
+note that a single batch occupies only one device at a time, since its next pass depends on the previous one. to keep all p stages busy, we need roughly p batches in flight in the ring at any moment. otherwise, the devices sit idle, which is the inference version of the pipeline bubble.
+
+for most cases, we also want the looped-back input to skip the queue at device-0, or else a long queue could severely impact the inference time of the batch. this priority has a cost, however: if looped-back batches always go first, they can starve the queue of new requests and increase their time to first token, so the scheduler needs some fairness policy. a batch can be removed from the ring once all sequences in the batch have met their end conditions. for further optimization, we can combine this with continuous batching, where we emit a sequence from the batch when it's done and replace it with another sequence waiting in the queue.
+
+finally, the stages should be load balanced, since the slowest stage sets the pace of the whole pipeline. layers are therefore not always divided equally: the first stage also holds the embedding and the last stage holds the language modeling head and sampling, so these stages are often assigned fewer transformer layers to compensate.
+
