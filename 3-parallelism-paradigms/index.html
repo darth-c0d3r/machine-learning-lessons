@@ -2447,9 +2447,9 @@
                 .ip-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 16px; }
                 .ip-title { font-size: 13px; letter-spacing: .08em; text-transform: uppercase; color: var(--text-secondary); }
                 .ip-title b { color: var(--accent); font-weight: 600; }
-                .ip-reload { font-family: var(--font-mono); font-size: 11px; letter-spacing: .06em; text-transform: uppercase; color: var(--accent); background: var(--accent-glow); border: 1px solid var(--accent); border-radius: 8px; padding: 6px 12px; cursor: pointer; flex-shrink: 0; transition: opacity .2s; }
-                .ip-reload:hover { opacity: .8; }
-                .ip-reload:active { opacity: .6; }
+                .ip-toggle { font-family: var(--font-mono); font-size: 11px; letter-spacing: .06em; text-transform: uppercase; color: var(--accent); background: var(--accent-glow); border: 1px solid var(--accent); border-radius: 8px; padding: 6px 12px; cursor: pointer; flex-shrink: 0; min-width: 84px; transition: opacity .2s; }
+                .ip-toggle:hover { opacity: .8; }
+                .ip-toggle:active { opacity: .6; }
                 .ip-panel { background: var(--bg-base); border: 1px solid var(--border-subtle); border-radius: 10px; padding: 16px; }
                 .ip-panel svg { width: 100%; height: auto; display: block; }
 
@@ -2481,7 +2481,7 @@
 
               <div class="ip-head">
                 <div class="ip-title"><b>pipeline inference</b> &nbsp;·&nbsp; queue + looped decode &nbsp;·&nbsp; p = 4</div>
-                <button class="ip-reload" type="button">↻ reload</button>
+                <button class="ip-toggle" type="button">▶ start</button>
               </div>
 
               <div class="ip-panel">
@@ -2493,7 +2493,7 @@
 
                   <!-- top caption + step counter -->
                   <text class="ip-cap s g l ip-step" x="14" y="26">step 0</text>
-                  <text class="ip-cap g" x="450" y="26">queue → device-0 → … → device-(p−1) → sample → back to device-0</text>
+                  <text class="ip-cap g" x="450" y="26">queue → device-0 → ... → device-(p−1) → sample → back to device-0</text>
 
                   <!-- request queue -->
                   <text class="ip-cap" x="60" y="92">request queue</text>
@@ -2537,7 +2537,7 @@
                   <!-- loopback -->
                   <path class="ip-lp" d="M 824 141 H 858 V 320 H 240 V 236" fill="none" marker-end="url(#ip-mk-s)"/>
                   <text class="ip-cap" x="550" y="354">sampled token → device-0 (priority: skips the queue)</text>
-                  <text class="ip-cap s" x="550" y="374">decode step · only b × d activations cross a stage boundary</text>
+                  <text class="ip-cap m" x="550" y="374">decode step · only b × d activations cross a stage boundary</text>
 
                   <!-- moving batches are drawn here -->
                   <g class="ip-layer"></g>
@@ -2563,16 +2563,16 @@
                 var layer = root.querySelector('.ip-layer');
                 var stages = root.querySelectorAll('.ip-stage');
                 var stepEl = root.querySelector('.ip-step');
-                var btn = root.querySelector('.ip-reload');
+                var btn = root.querySelector('.ip-toggle');
 
                 function pos(i)  { return { x: 240 + 170 * i, y: 141 }; }
                 function qpos(i) { return { x: 60, y: 141 + 34 * i }; }
                 var EXIT = { x: 750, y: 62 };
                 function tr(p) { return 'translate(' + p.x + 'px,' + p.y + 'px)'; }
 
-                var gen = 0, n, t, queue, ring;
+                var gen = 0, running = false, n, t, queue, ring;
 
-                // timeouts tied to a run; a reload bumps gen and cancels them all
+                // timeouts tied to a run; stopping bumps gen and cancels them all
                 function later(fn, ms) {
                   var g = gen;
                   setTimeout(function () { if (g === gen) fn(); }, ms);
@@ -2664,18 +2664,30 @@
                   later(step, MOVE + HOLD);
                 }
 
-                function start() {
-                  gen++;                       // cancels any pending timeouts from the previous run
+                // static initial state: 3 batches waiting in the queue, ring empty
+                function reset() {
+                  gen++;                       // cancels any pending timeouts from a running pipeline
+                  running = false;
                   while (layer.firstChild) layer.removeChild(layer.firstChild);
                   for (var s = 0; s < P; s++) stages[s].classList.remove('on');
                   n = 0; t = 0; queue = []; ring = [null, null, null, null];
                   stepEl.textContent = 'step 0';
                   for (var i = 0; i < 3; i++) enqueue(i, false);
-                  later(step, 800);
+                  btn.textContent = '▶ start';
                 }
 
-                btn.addEventListener('click', start);
-                start();
+                function toggle() {
+                  if (running) {
+                    reset();
+                  } else {
+                    running = true;
+                    btn.textContent = '■ stop';
+                    later(step, 400);
+                  }
+                }
+
+                btn.addEventListener('click', toggle);
+                reset();
               })();
               </script>
             </div>
