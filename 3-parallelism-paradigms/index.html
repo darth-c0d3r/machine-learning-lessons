@@ -2699,7 +2699,7 @@
         <section>
             <h2>sequence parallelism</h2>
 
-            <p>sequence parallelism is a relatively recent paradigm being built to tackle the growing context sizes of large language models. with sequence lengths going well into millions of tokens, splitting compute along the length helps in efficient training and inference at scale. different approaches have been used by different labs to solve this problem, and the nuances of each deserve an in-depth look. the systems designed to work with such long sequences are truly innovative and are at the cutting edge of the modern distributed machine learning stack. we'll cover 3 approaches: ulysses (by deepspeed), megatron-sp (by nvidia), and ring attention (pieter abbeel's lab in uc berkeley).</p>
+            <p>sequence parallelism is a relatively recent paradigm being built to tackle the growing context sizes of large language models. with sequence lengths going well into millions of tokens, splitting compute along the length helps in efficient training and inference at scale. different approaches have been used by different labs to solve this problem, and the nuances of each deserve an in-depth look. the systems designed to work with such long sequences are truly innovative and are at the cutting edge of the modern distributed machine learning stack. meta's llama 3 was trained across 16000 devices using 4d-parallelism. there are 3 popular approaches: ulysses (by deepspeed), ring attention (pieter abbeel's lab in uc berkeley), and megatron-sp (by nvidia). we'll cover the first two.</p>
 
             <h3>deepspeed ulysses</h3>
 
@@ -2735,9 +2735,11 @@
                 .sp-cap.l { text-anchor: start; }
                 .sp-cap.s { font-size: 11px; }
                 .sp-cap.x { font-size: 10px; }
-                .sp-pp { stroke: var(--accent); stroke-width: 1.5; fill: none; stroke-dasharray: 5 4; }
-                .sp-a2a { stroke: var(--text-secondary); stroke-width: 1; fill: none; stroke-dasharray: 4 3; opacity: .55; }
-                .sp-ad { stroke: var(--accent); stroke-width: 1.5; fill: none; stroke-dasharray: 5 4; }
+                .sp-pp  { stroke: var(--accent); stroke-width: 1.5; fill: none; stroke-dasharray: 5 4; animation: sp-flow 1s linear infinite; }
+                .sp-a2a { stroke: var(--text-secondary); stroke-width: 1; fill: none; stroke-dasharray: 4 3; opacity: .55; animation: sp-flow7 1s linear infinite; }
+                .sp-ad  { stroke: var(--accent); stroke-width: 1.5; fill: none; stroke-dasharray: 5 4; animation: sp-flow 1s linear infinite; }
+                @keyframes sp-flow  { to { stroke-dashoffset: -9; } }
+                @keyframes sp-flow7 { to { stroke-dashoffset: -7; } }
                 .sp-br { stroke: var(--text-secondary); stroke-width: 1.2; fill: none; }
                 .sp-br.g { stroke: var(--accent); }
                 .sp-head-g { fill: var(--accent); }
@@ -2999,11 +3001,13 @@
                 .sp-cap.l { text-anchor: start; }
                 .sp-cap.s { font-size: 11px; }
                 .sp-cap.x { font-size: 10px; }
-                .sp-pp { stroke: var(--accent); stroke-width: 1.5; fill: none; stroke-dasharray: 5 4; }
-                .sp-ad { stroke: var(--accent); stroke-width: 1.5; fill: none; stroke-dasharray: 5 4; }
-                .sp-ar { stroke: var(--text-secondary); stroke-width: 1.5; fill: none; stroke-dasharray: 5 4; }
-                .sp-a0 { stroke: var(--text-secondary); stroke-width: 1; fill: none; opacity: .5; }
-                .sp-a1 { stroke: var(--text-secondary); stroke-width: 1; fill: none; stroke-dasharray: 2 3; opacity: .8; }
+                .sp-pp { stroke: var(--accent); stroke-width: 1.5; fill: none; stroke-dasharray: 5 4; animation: sp-flow 1s linear infinite; }
+                .sp-ad { stroke: var(--accent); stroke-width: 1.5; fill: none; stroke-dasharray: 5 4; animation: sp-flow 1s linear infinite; }
+                .sp-ar { stroke: var(--text-secondary); stroke-width: 1.5; fill: none; stroke-dasharray: 5 4; animation: sp-flow 1s linear infinite; }
+                .sp-a0 { stroke: var(--text-secondary); stroke-width: 1; fill: none; stroke-dasharray: 5 4; opacity: .5; animation: sp-flow 1s linear infinite; }
+                .sp-a1 { stroke: var(--text-secondary); stroke-width: 1; fill: none; stroke-dasharray: 2 3; opacity: .8; animation: sp-flow5 1s linear infinite; }
+                @keyframes sp-flow  { to { stroke-dashoffset: -9; } }
+                @keyframes sp-flow5 { to { stroke-dashoffset: -10; } }
                 .sp-br { stroke: var(--text-secondary); stroke-width: 1.2; fill: none; }
                 .sp-br.g { stroke: var(--accent); }
                 .sp-head-g { fill: var(--accent); }

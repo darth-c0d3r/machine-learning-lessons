@@ -252,7 +252,7 @@ finally, the stages should be load balanced, since the slowest stage sets the pa
 
 ## sequence parallelism
 
-sequence parallelism is a relatively recent paradigm being built to tackle the growing context sizes of large language models. with sequence lengths going well into millions of tokens, splitting compute along the length helps in efficient training and inference at scale. different approaches have been used by different labs to solve this problem, and the nuances of each deserve an in-depth look. the systems designed to work with such long sequences are truly innovative and are at the cutting edge of the modern distributed machine learning stack. we'll cover 3 approaches: ulysses (by deepspeed), megatron-sp (by nvidia), and ring attention (pieter abbeel's lab in uc berkeley).
+sequence parallelism is a relatively recent paradigm being built to tackle the growing context sizes of large language models. with sequence lengths going well into millions of tokens, splitting compute along the length helps in efficient training and inference at scale. different approaches have been used by different labs to solve this problem, and the nuances of each deserve an in-depth look. the systems designed to work with such long sequences are truly innovative and are at the cutting edge of the modern distributed machine learning stack. meta's llama 3 was trained across 16000 devices using 4d-parallelism. there are 3 popular approaches: ulysses (by deepspeed), ring attention (pieter abbeel's lab in uc berkeley), and megatron-sp (by nvidia). we'll cover the first two.
 
 ### deepspeed ulysses
 
@@ -311,3 +311,6 @@ the weights of a tensor-parallel shard are replicated across the `sp` groups, an
 - **heads:** the head count must be divisible by `sp * tp`. with grouped-query attention, the limit is the number of kv heads, unless kv heads are replicated, which costs extra memory and communication.
 - **placement:** tensor parallelism sends a collective on the critical path of every block, so the tensor-parallel group should sit on the fastest links, within an nvlink domain. the sequence-parallel groups come next and are more tolerant of slower links. pipeline and data parallelism are placed outside these.
 - **inference:** as with ulysses alone, this combination is mostly useful for prefill. in decode there is one token per sequence, so there is no sequence dimension to shard.
+
+### ring attention
+
