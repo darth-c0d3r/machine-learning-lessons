@@ -2692,6 +2692,538 @@
               </script>
             </div>
 
+        </section>
+
+        <hr class="divider">
+
+        <section>
+            <h2>sequence parallelism</h2>
+
+            <p>sequence parallelism is a relatively recent paradigm being built to tackle the growing context sizes of large language models. with sequence lengths going well into millions of tokens, splitting compute along the length helps in efficient training and inference at scale. different approaches have been used by different labs to solve this problem, and the nuances of each deserve an in-depth look. the systems designed to work with such long sequences are truly innovative and are at the cutting edge of the modern distributed machine learning stack. we'll cover 3 approaches: ulysses (by deepspeed), megatron-sp (by nvidia), and ring attention (pieter abbeel's lab in uc berkeley).</p>
+
+            <h3>deepspeed ulysses</h3>
+
+            <p>paper: <a href="https://arxiv.org/pdf/2309.14509" target="_blank" rel="noopener">system optimizations for enabling training of extreme long sequence transformer models</a></p>
+
+            <p>we'll discuss how ulysses is implemented individually before covering its usage alongside other paradigms. in this mode of parallelism, the model is replicated on each device (degree of parallelism = $P$), and the sequence is split along the tokens such that for a sequence of length $s$, each device gets a contiguous slab of $s / P$ tokens. most operations in transformers can be applied independently on these distributed tokens: the entire feed-forward layer, the qkv projections, the output projections, layer norms, etc. only the self-attention function requires values stored across devices. here, the computation proceeds by switching from a sequence-dimension split to a head-dimension split for the attention function and goes back to the sequence-dimension alignment after that. two small details: rotary embeddings must use the global positions of each device's token slab (not local indices from 0 to $s / P - 1$), and the loss is computed on each device's own tokens and combined across devices.</p>
+
+            <p>after the qkv projection stage, each device holds the QKV vectors for each attention head but for only a fraction of the sequence. each tensor at every device is of the shape <code class="language-plaintext highlighter-rouge">batch_size, seq_len / P, num_heads, d_head</code>. at this point, we can split this tensor along the num_heads dimension and use the all-to-all communication primitive such that the resultant tensor at each device is <code class="language-plaintext highlighter-rouge">batch_size, seq_len, num_heads / P, d_head</code> (obviously, this requires the number of heads to be divisible by the degree of sequence parallelism). the self-attention function can now be applied at each device independently, since each device contains the entire sequence, albeit for a fraction of the heads. this also balances the causal-mask work across devices, since every device attends over the full sequence for its own heads. after the resultant representations for each head are obtained, an all-to-all operation resets the orientation along the sequence length dimension.</p>
+
+            <p>implementing ulysses-style sequence parallelism involves 2 all-to-all rounds per transformer layer in the forward pass: one before attention (with q, k, and v fused into a single call) and one after it, on the attention output. the backward pass mirrors these with 2 more all-to-all operations per layer. like tensor parallelism, this mode is communication heavy, so it is often placed within a node, although all-to-all traffic is more tolerant of slower links than tensor parallelism's all-reduces, so running it across nodes is also feasible. the degree of parallelism is capped by the number of heads, since it must divide <code class="language-plaintext highlighter-rouge">num_heads</code> (with grouped-query attention, it is limited by the number of kv heads instead; implementations can replicate kv heads to go beyond this, at the cost of extra memory and communication). recall that tensor parallelism involves 2 all-reduce operations per transformer layer in the forward pass. tensor parallelism's communication volume per device does not shrink as the degree of parallelism grows, as it transfers the partial-sum tensors which are of the same size as the resultant tensor. in ulysses, each device sends and receives only about $1 / P$ of the activation tensor in each all-to-all, so the per-device communication volume stays roughly constant if the sequence length and the degree of parallelism grow together.</p>
+
+            <p>there is one more communication step in training that the all-to-all operations do not cover: gradient synchronization. the weights are replicated, but each device only processes its own slab of tokens, so each device computes a partial gradient for every parameter. the gradient of a weight is a sum over all tokens, and the tokens are spread across the $P$ devices, so these partial gradients must be summed across the sequence-parallel group once per optimizer step (an all-reduce, or a reduce-scatter if the optimizer states are sharded). when ulysses is combined with data parallelism, this reduction runs over the combined sequence-parallel and data-parallel group. the volume is that of the whole model's gradients regardless of the sequence length. it is typically overlapped with the backward pass by reducing gradients in buckets as they become ready. since this cost is paid once per step and does not depend on $s$, it is amortized over more tokens as sequences get longer, which is part of why ulysses suits long-context training.</p>
+
+            <p>while tensor parallelism splits the large mat-mul operations (and the activations inside them), the layer norms, residual adds, and activations at block boundaries are replicated at each device. for long sequences, the number of activations grows proportionally with the sequence length, so this replicated part of the activation memory still grows with $s$. ulysses shards the activations by $P$, which makes the activation memory more manageable, but it pays for this by replicating the weights. therefore, the real trade-off is weight memory vs activation memory, and in practice we often use the two in conjunction. when the weights are too large to replicate, ulysses is combined with ZeRO-3/FSDP to shard them, at the cost of extra communication: parameter all-gathers before each layer's forward and backward computation, and gradient reduce-scatters in place of the all-reduce described above. the flops per device are the same for both techniques (other than the duplicated layer-norms and residual-adds), since both split the total work into $P$ shards, although the mat-mul shapes differ: sequence parallelism runs full-size weight matrices on $s / P$ tokens, while tensor parallelism runs $1 / P$-size weight matrices on all $s$ tokens.</p>
+
+            <p>during inference, ulysses is largely restricted to being used for the pre-fill stage. in decode, there is only one new token per sequence, so there is no sequence dimension left to split, and the all-to-all operations have nothing to work with. replicating the weights is also a poor fit for a memory-bound stage: each device would stream the entire model's weights at every step instead of $1 / P$ of them. the kv cache, on the other hand, can still be sharded by heads, as in tensor parallelism.</p>
+
+            <div class="sp">
+              <style>
+                .sp { background: var(--bg-surface); border: 1px solid var(--border-subtle); border-radius: 14px; padding: 24px; font-family: var(--font-sans); color: var(--text-primary); }
+                .sp-title { font-size: 13px; letter-spacing: .08em; text-transform: uppercase; color: var(--text-secondary); margin-bottom: 16px; }
+                .sp-title b { color: var(--accent); font-weight: 600; }
+                .sp-panel { background: var(--bg-base); border: 1px solid var(--border-subtle); border-radius: 10px; padding: 16px; }
+                .sp-panel svg { width: 100%; height: auto; display: block; }
+
+                .sp-node { fill: var(--bg-surface); stroke: var(--border-subtle); stroke-width: 1; }
+                .sp-on { fill: var(--accent-glow); stroke: var(--accent); stroke-width: 1; }
+                .sp-off { fill: none; stroke: var(--border-subtle); stroke-width: 1; }
+                .sp-name { font-family: var(--font-mono); font-size: 17px; font-weight: 600; fill: var(--text-primary); text-anchor: middle; }
+                .sp-name.g { fill: var(--accent); }
+                .sp-cap { font-family: var(--font-mono); font-size: 13px; fill: var(--text-secondary); text-anchor: middle; }
+                .sp-cap.g { fill: var(--accent); }
+                .sp-cap.l { text-anchor: start; }
+                .sp-cap.s { font-size: 11px; }
+                .sp-cap.x { font-size: 10px; }
+                .sp-pp { stroke: var(--accent); stroke-width: 1.5; fill: none; stroke-dasharray: 5 4; }
+                .sp-a2a { stroke: var(--text-secondary); stroke-width: 1; fill: none; stroke-dasharray: 4 3; opacity: .55; }
+                .sp-ad { stroke: var(--accent); stroke-width: 1.5; fill: none; stroke-dasharray: 5 4; }
+                .sp-br { stroke: var(--text-secondary); stroke-width: 1.2; fill: none; }
+                .sp-br.g { stroke: var(--accent); }
+                .sp-head-g { fill: var(--accent); }
+
+                .sp-legend { display: flex; gap: 18px; flex-wrap: wrap; margin-top: 14px; font-family: var(--font-mono); font-size: 10px; color: var(--text-secondary); }
+                .sp-legend i { display: inline-block; width: 14px; height: 9px; border-radius: 2px; margin-right: 6px; vertical-align: -1px; }
+                .sp-legend .lg { background: var(--accent-glow); border: 1px solid var(--accent); }
+                .sp-legend .le { border: 1px solid var(--border-subtle); }
+                .sp-legend .lp { border-top: 2px dashed var(--accent); height: 0; }
+                .sp-legend .ld { border-top: 2px dashed var(--text-secondary); height: 0; }
+              </style>
+
+              <div class="sp-title"><b>ulysses sequence parallelism</b> &nbsp;·&nbsp; forward pass, one transformer layer &nbsp;·&nbsp; P = 4</div>
+
+              <div class="sp-panel">
+                <svg viewBox="0 0 900 560" xmlns="http://www.w3.org/2000/svg">
+                  <defs>
+                    <marker id="sp-mk-g" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path class="sp-head-g" d="M0 0L10 5L0 10z"/></marker>
+
+                    <!-- 4x4 grid: rows = token slabs (s/P each), columns = head groups (h/P each) -->
+                    <g id="sp-grid">
+                      <rect class="sp-off" x="0"  y="0"  width="11" height="11" rx="2"/><rect class="sp-off" x="13" y="0"  width="11" height="11" rx="2"/><rect class="sp-off" x="26" y="0"  width="11" height="11" rx="2"/><rect class="sp-off" x="39" y="0"  width="11" height="11" rx="2"/>
+                      <rect class="sp-off" x="0"  y="13" width="11" height="11" rx="2"/><rect class="sp-off" x="13" y="13" width="11" height="11" rx="2"/><rect class="sp-off" x="26" y="13" width="11" height="11" rx="2"/><rect class="sp-off" x="39" y="13" width="11" height="11" rx="2"/>
+                      <rect class="sp-off" x="0"  y="26" width="11" height="11" rx="2"/><rect class="sp-off" x="13" y="26" width="11" height="11" rx="2"/><rect class="sp-off" x="26" y="26" width="11" height="11" rx="2"/><rect class="sp-off" x="39" y="26" width="11" height="11" rx="2"/>
+                      <rect class="sp-off" x="0"  y="39" width="11" height="11" rx="2"/><rect class="sp-off" x="13" y="39" width="11" height="11" rx="2"/><rect class="sp-off" x="26" y="39" width="11" height="11" rx="2"/><rect class="sp-off" x="39" y="39" width="11" height="11" rx="2"/>
+                    </g>
+                    <!-- sequence-sharded: device i holds row i (all heads) -->
+                    <g id="sp-r0"><rect class="sp-on" x="0" y="0" width="11" height="11" rx="2"/><rect class="sp-on" x="13" y="0" width="11" height="11" rx="2"/><rect class="sp-on" x="26" y="0" width="11" height="11" rx="2"/><rect class="sp-on" x="39" y="0" width="11" height="11" rx="2"/></g>
+                    <g id="sp-r1"><rect class="sp-on" x="0" y="13" width="11" height="11" rx="2"/><rect class="sp-on" x="13" y="13" width="11" height="11" rx="2"/><rect class="sp-on" x="26" y="13" width="11" height="11" rx="2"/><rect class="sp-on" x="39" y="13" width="11" height="11" rx="2"/></g>
+                    <g id="sp-r2"><rect class="sp-on" x="0" y="26" width="11" height="11" rx="2"/><rect class="sp-on" x="13" y="26" width="11" height="11" rx="2"/><rect class="sp-on" x="26" y="26" width="11" height="11" rx="2"/><rect class="sp-on" x="39" y="26" width="11" height="11" rx="2"/></g>
+                    <g id="sp-r3"><rect class="sp-on" x="0" y="39" width="11" height="11" rx="2"/><rect class="sp-on" x="13" y="39" width="11" height="11" rx="2"/><rect class="sp-on" x="26" y="39" width="11" height="11" rx="2"/><rect class="sp-on" x="39" y="39" width="11" height="11" rx="2"/></g>
+                    <!-- head-sharded: device j holds column j (full sequence) -->
+                    <g id="sp-c0"><rect class="sp-on" x="0" y="0" width="11" height="11" rx="2"/><rect class="sp-on" x="0" y="13" width="11" height="11" rx="2"/><rect class="sp-on" x="0" y="26" width="11" height="11" rx="2"/><rect class="sp-on" x="0" y="39" width="11" height="11" rx="2"/></g>
+                    <g id="sp-c1"><rect class="sp-on" x="13" y="0" width="11" height="11" rx="2"/><rect class="sp-on" x="13" y="13" width="11" height="11" rx="2"/><rect class="sp-on" x="13" y="26" width="11" height="11" rx="2"/><rect class="sp-on" x="13" y="39" width="11" height="11" rx="2"/></g>
+                    <g id="sp-c2"><rect class="sp-on" x="26" y="0" width="11" height="11" rx="2"/><rect class="sp-on" x="26" y="13" width="11" height="11" rx="2"/><rect class="sp-on" x="26" y="26" width="11" height="11" rx="2"/><rect class="sp-on" x="26" y="39" width="11" height="11" rx="2"/></g>
+                    <g id="sp-c3"><rect class="sp-on" x="39" y="0" width="11" height="11" rx="2"/><rect class="sp-on" x="39" y="13" width="11" height="11" rx="2"/><rect class="sp-on" x="39" y="26" width="11" height="11" rx="2"/><rect class="sp-on" x="39" y="39" width="11" height="11" rx="2"/></g>
+                    <!-- hidden-dim tensors (x, y): token slabs only -->
+                    <g id="sp-slab">
+                      <rect class="sp-off" x="0" y="0"  width="50" height="11" rx="2"/><rect class="sp-off" x="0" y="13" width="50" height="11" rx="2"/>
+                      <rect class="sp-off" x="0" y="26" width="50" height="11" rx="2"/><rect class="sp-off" x="0" y="39" width="50" height="11" rx="2"/>
+                    </g>
+                    <g id="sp-s0"><rect class="sp-on" x="0" y="0"  width="50" height="11" rx="2"/></g>
+                    <g id="sp-s1"><rect class="sp-on" x="0" y="13" width="50" height="11" rx="2"/></g>
+                    <g id="sp-s2"><rect class="sp-on" x="0" y="26" width="50" height="11" rx="2"/></g>
+                    <g id="sp-s3"><rect class="sp-on" x="0" y="39" width="50" height="11" rx="2"/></g>
+                  </defs>
+
+                  <!-- top caption -->
+                  <text class="sp-cap g" x="450" y="24">sequence-sharded → head-sharded → sequence-sharded, via 2 all-to-alls per layer</text>
+
+                  <!-- operation headers -->
+                  <text class="sp-cap" x="186" y="52">qkv proj</text>
+                  <text class="sp-cap s" x="186" y="67">local</text>
+                  <text class="sp-cap g" x="331" y="52">all-to-all #1</text>
+                  <text class="sp-cap s g" x="331" y="67">comm · q, k, v fused</text>
+                  <text class="sp-cap" x="476" y="52">attention</text>
+                  <text class="sp-cap s" x="476" y="67">local · h/P heads</text>
+                  <text class="sp-cap g" x="621" y="52">all-to-all #2</text>
+                  <text class="sp-cap s g" x="621" y="67">comm · attn output</text>
+                  <text class="sp-cap" x="766" y="52">out proj + ffn</text>
+                  <text class="sp-cap s" x="766" y="67">local</text>
+
+                  <!-- device bands -->
+                  <rect class="sp-node" x="86" y="84"  width="780" height="80" rx="8"/>
+                  <rect class="sp-node" x="86" y="174" width="780" height="80" rx="8"/>
+                  <rect class="sp-node" x="86" y="264" width="780" height="80" rx="8"/>
+                  <rect class="sp-node" x="86" y="354" width="780" height="80" rx="8"/>
+
+                  <text class="sp-cap l" x="14" y="128">device 0</text>
+                  <text class="sp-cap l" x="14" y="218">device 1</text>
+                  <text class="sp-cap l" x="14" y="308">device 2</text>
+                  <text class="sp-cap l" x="14" y="398">device 3</text>
+
+                  <!-- ============ tensors, device 0 ============ -->
+                  <use href="#sp-slab" x="96"  y="99"/><use href="#sp-s0" x="96"  y="99"/>
+                  <use href="#sp-grid" x="226" y="99"/><use href="#sp-r0" x="226" y="99"/>
+                  <use href="#sp-grid" x="386" y="99"/><use href="#sp-c0" x="386" y="99"/>
+                  <use href="#sp-grid" x="516" y="99"/><use href="#sp-c0" x="516" y="99"/>
+                  <use href="#sp-grid" x="676" y="99"/><use href="#sp-r0" x="676" y="99"/>
+                  <use href="#sp-slab" x="806" y="99"/><use href="#sp-s0" x="806" y="99"/>
+
+                  <!-- device 1 -->
+                  <use href="#sp-slab" x="96"  y="189"/><use href="#sp-s1" x="96"  y="189"/>
+                  <use href="#sp-grid" x="226" y="189"/><use href="#sp-r1" x="226" y="189"/>
+                  <use href="#sp-grid" x="386" y="189"/><use href="#sp-c1" x="386" y="189"/>
+                  <use href="#sp-grid" x="516" y="189"/><use href="#sp-c1" x="516" y="189"/>
+                  <use href="#sp-grid" x="676" y="189"/><use href="#sp-r1" x="676" y="189"/>
+                  <use href="#sp-slab" x="806" y="189"/><use href="#sp-s1" x="806" y="189"/>
+
+                  <!-- device 2 -->
+                  <use href="#sp-slab" x="96"  y="279"/><use href="#sp-s2" x="96"  y="279"/>
+                  <use href="#sp-grid" x="226" y="279"/><use href="#sp-r2" x="226" y="279"/>
+                  <use href="#sp-grid" x="386" y="279"/><use href="#sp-c2" x="386" y="279"/>
+                  <use href="#sp-grid" x="516" y="279"/><use href="#sp-c2" x="516" y="279"/>
+                  <use href="#sp-grid" x="676" y="279"/><use href="#sp-r2" x="676" y="279"/>
+                  <use href="#sp-slab" x="806" y="279"/><use href="#sp-s2" x="806" y="279"/>
+
+                  <!-- device 3 -->
+                  <use href="#sp-slab" x="96"  y="369"/><use href="#sp-s3" x="96"  y="369"/>
+                  <use href="#sp-grid" x="226" y="369"/><use href="#sp-r3" x="226" y="369"/>
+                  <use href="#sp-grid" x="386" y="369"/><use href="#sp-c3" x="386" y="369"/>
+                  <use href="#sp-grid" x="516" y="369"/><use href="#sp-c3" x="516" y="369"/>
+                  <use href="#sp-grid" x="676" y="369"/><use href="#sp-r3" x="676" y="369"/>
+                  <use href="#sp-slab" x="806" y="369"/><use href="#sp-s3" x="806" y="369"/>
+
+                  <!-- ============ local compute arrows ============ -->
+                  <line class="sp-pp" x1="150" y1="124" x2="222" y2="124" marker-end="url(#sp-mk-g)"/>
+                  <line class="sp-pp" x1="150" y1="214" x2="222" y2="214" marker-end="url(#sp-mk-g)"/>
+                  <line class="sp-pp" x1="150" y1="304" x2="222" y2="304" marker-end="url(#sp-mk-g)"/>
+                  <line class="sp-pp" x1="150" y1="394" x2="222" y2="394" marker-end="url(#sp-mk-g)"/>
+
+                  <line class="sp-pp" x1="440" y1="124" x2="512" y2="124" marker-end="url(#sp-mk-g)"/>
+                  <line class="sp-pp" x1="440" y1="214" x2="512" y2="214" marker-end="url(#sp-mk-g)"/>
+                  <line class="sp-pp" x1="440" y1="304" x2="512" y2="304" marker-end="url(#sp-mk-g)"/>
+                  <line class="sp-pp" x1="440" y1="394" x2="512" y2="394" marker-end="url(#sp-mk-g)"/>
+
+                  <line class="sp-pp" x1="730" y1="124" x2="802" y2="124" marker-end="url(#sp-mk-g)"/>
+                  <line class="sp-pp" x1="730" y1="214" x2="802" y2="214" marker-end="url(#sp-mk-g)"/>
+                  <line class="sp-pp" x1="730" y1="304" x2="802" y2="304" marker-end="url(#sp-mk-g)"/>
+                  <line class="sp-pp" x1="730" y1="394" x2="802" y2="394" marker-end="url(#sp-mk-g)"/>
+
+                  <!-- ============ all-to-all #1: block (i, j) goes from device i to device j ============ -->
+                  <line class="sp-a2a" x1="280" y1="124" x2="382" y2="214"/>
+                  <line class="sp-a2a" x1="280" y1="124" x2="382" y2="304"/>
+                  <line class="sp-a2a" x1="280" y1="124" x2="382" y2="394"/>
+                  <line class="sp-a2a" x1="280" y1="214" x2="382" y2="124"/>
+                  <line class="sp-a2a" x1="280" y1="214" x2="382" y2="304"/>
+                  <line class="sp-a2a" x1="280" y1="214" x2="382" y2="394"/>
+                  <line class="sp-a2a" x1="280" y1="304" x2="382" y2="124"/>
+                  <line class="sp-a2a" x1="280" y1="304" x2="382" y2="214"/>
+                  <line class="sp-a2a" x1="280" y1="304" x2="382" y2="394"/>
+                  <line class="sp-a2a" x1="280" y1="394" x2="382" y2="124"/>
+                  <line class="sp-a2a" x1="280" y1="394" x2="382" y2="214"/>
+                  <line class="sp-a2a" x1="280" y1="394" x2="382" y2="304"/>
+                  <line class="sp-ad" x1="280" y1="124" x2="382" y2="124"/>
+                  <line class="sp-ad" x1="280" y1="214" x2="382" y2="214"/>
+                  <line class="sp-ad" x1="280" y1="304" x2="382" y2="304"/>
+                  <line class="sp-ad" x1="280" y1="394" x2="382" y2="394"/>
+
+                  <!-- ============ all-to-all #2 ============ -->
+                  <line class="sp-a2a" x1="570" y1="124" x2="672" y2="214"/>
+                  <line class="sp-a2a" x1="570" y1="124" x2="672" y2="304"/>
+                  <line class="sp-a2a" x1="570" y1="124" x2="672" y2="394"/>
+                  <line class="sp-a2a" x1="570" y1="214" x2="672" y2="124"/>
+                  <line class="sp-a2a" x1="570" y1="214" x2="672" y2="304"/>
+                  <line class="sp-a2a" x1="570" y1="214" x2="672" y2="394"/>
+                  <line class="sp-a2a" x1="570" y1="304" x2="672" y2="124"/>
+                  <line class="sp-a2a" x1="570" y1="304" x2="672" y2="214"/>
+                  <line class="sp-a2a" x1="570" y1="304" x2="672" y2="394"/>
+                  <line class="sp-a2a" x1="570" y1="394" x2="672" y2="124"/>
+                  <line class="sp-a2a" x1="570" y1="394" x2="672" y2="214"/>
+                  <line class="sp-a2a" x1="570" y1="394" x2="672" y2="304"/>
+                  <line class="sp-ad" x1="570" y1="124" x2="672" y2="124"/>
+                  <line class="sp-ad" x1="570" y1="214" x2="672" y2="214"/>
+                  <line class="sp-ad" x1="570" y1="304" x2="672" y2="304"/>
+                  <line class="sp-ad" x1="570" y1="394" x2="672" y2="394"/>
+
+                  <!-- tensor names and shapes -->
+                  <text class="sp-cap s g" x="121" y="456">x</text>
+                  <text class="sp-cap x" x="121" y="472">[b, s/P, d_model]</text>
+                  <text class="sp-cap s g" x="251" y="456">q · k · v</text>
+                  <text class="sp-cap x" x="251" y="472">[b, s/P, h, d_head]</text>
+                  <text class="sp-cap s g" x="411" y="456">q · k · v</text>
+                  <text class="sp-cap x" x="411" y="472">[b, s, h/P, d_head]</text>
+                  <text class="sp-cap s g" x="541" y="456">attn out</text>
+                  <text class="sp-cap x" x="541" y="472">[b, s, h/P, d_head]</text>
+                  <text class="sp-cap s g" x="701" y="456">attn out</text>
+                  <text class="sp-cap x" x="701" y="472">[b, s/P, h, d_head]</text>
+                  <text class="sp-cap s g" x="831" y="456">y</text>
+                  <text class="sp-cap x" x="831" y="472">[b, s/P, d_model]</text>
+
+                  <!-- sharding brackets -->
+                  <path class="sp-br" d="M 96 484 V 490 H 276 V 484"/>
+                  <text class="sp-cap s" x="186" y="506">split along sequence</text>
+                  <path class="sp-br g" d="M 386 484 V 490 H 566 V 484"/>
+                  <text class="sp-cap s g" x="476" y="506">split along heads</text>
+                  <path class="sp-br" d="M 676 484 V 490 H 856 V 484"/>
+                  <text class="sp-cap s" x="766" y="506">split along sequence</text>
+
+                  <!-- takeaway -->
+                  <text class="sp-name g" x="450" y="544">attention sees the full sequence, but only h/P heads</text>
+                </svg>
+              </div>
+
+              <div class="sp-legend">
+                <span><i class="lg"></i>block held on this device</span>
+                <span><i class="le"></i>block held on another device</span>
+                <span><i class="lp"></i>local compute</span>
+                <span><i class="ld"></i>all-to-all: block (i, j) moves from device i to device j; diagonal blocks stay</span>
+                <span>grid: rows = token slabs (s/P each), columns = head groups (h/P each)</span>
+              </div>
+            </div>
+
+            <h3>combining ulysses and tensor parallelism</h3>
+
+            <p>deepspeed ulysses requires the model to be replicated on every device. when the model doesn't fit on a single device, we combine it with other techniques. pipeline and data parallelism sit higher in the stack and can be layered on trivially. zero-3/fsdp shards the model weights and obtains them just in time with all-gathers, and with weight sharding ulysses can even be used on its own, without tensor parallelism. nonetheless, combining tensor parallelism with ulysses gives a very elegant, mesh-like system within a node, and it lets us trade weight memory, activation memory, and communication against each other.</p>
+
+            <h4>the device mesh</h4>
+
+            <p>we split the gpus in a node into a 2d mesh: a sequence-parallel degree $sp$ and a tensor-parallel degree $tp$, with total gpus = $sp \times tp$. each device has a coordinate $(sp\_rank, tp\_rank)$, and two kinds of process groups follow from it:</p>
+
+            <ul>
+              <li><strong>tensor-parallel groups:</strong> the $tp$ devices that share the same $sp\_rank$. there are $sp$ of them. they split the weights of every layer, exactly as in ordinary tensor parallelism.</li>
+              <li><strong>sequence-parallel groups:</strong> the $sp$ devices that share the same $tp\_rank$. there are $tp$ of them. they split the sequence, and the ulysses all-to-alls run inside them.</li>
+            </ul>
+
+            <p>as an example, take 8 gpus with $tp = 2$ and $sp = 4$: there are 4 tensor-parallel groups of 2 devices each, and 2 sequence-parallel groups of 4 devices each. the two extremes recover the pure techniques: $sp = 1$ is plain tensor parallelism, and $tp = 1$ is plain ulysses.</p>
+
+            <p>in terms of what each device holds, the weights are sharded $tp$ ways within a tensor-parallel group, and each shard is replicated across the $sp$ groups. the sequence is split $sp$ ways, so each device works on $s / sp$ tokens, and tokens are replicated across the $tp$ devices in a group, as in ordinary tensor parallelism.</p>
+
+            <h4>the forward pass through one layer</h4>
+
+            <ol>
+              <li><strong>input and norms.</strong> the sequence is split into $sp$ contiguous slabs. every device in tensor-parallel group $r$ holds slab $r$ with the full hidden dimension, shape $(b, s / sp, d)$. layer norms and residual adds are token-wise, so they run locally. they are replicated across the $tp$ devices of a group.</li>
+              <li><strong>qkv projections.</strong> as in tensor parallelism, the weights are split by columns, which means by heads: each device computes q, k, and v for its $nh / tp$ heads. but it only does this for its own $s / sp$ tokens, so each device holds tensors of shape $(b, s / sp, nh / tp, d\_head)$. across the mesh this is a block grid of $sp$ sequence slabs by $tp$ head groups.</li>
+              <li><strong>first all-to-all (inside each sequence-parallel group).</strong> each device exchanges data only with the $sp$ devices that have the same $tp\_rank$, which hold the same heads for other slabs. one all-to-all converts a sequence split into a head split, giving each device the shape $(b, s, nh / (sp \times tp), d\_head)$: the entire sequence, for $nh / (sp \times tp)$ heads. note that this is a separate all-to-all per sequence-parallel group ($tp$ of them in parallel), not a single joint operation over the whole node.</li>
+              <li><strong>attention.</strong> each device runs full-sequence attention for its own heads, with no further communication.</li>
+              <li><strong>second all-to-all.</strong> the same groups exchange data again to return to the $(b, s / sp, nh / tp, d\_head)$ layout.</li>
+              <li><strong>output projection and ffn.</strong> the weights are tensor-parallel: the output projection is split by rows, the ffn's first matrix by columns and its second by rows. each of these blocks ends with an <strong>all-reduce inside the tensor-parallel group</strong>, but on only $s / sp$ tokens. so 2 all-reduces (after attention and after the ffn) plus 2 all-to-alls per layer in the forward pass.</li>
+            </ol>
+
+            <p>the rest of the layer (residual adds, norms) proceeds locally on $s / sp$ tokens.</p>
+
+            <h4>memory and compute</h4>
+
+            <ul>
+              <li><strong>weights:</strong> each device holds $1 / tp$ of the model. this is $sp$ times more than tensor parallelism over all $sp \times tp$ devices would need, and it is the price of using sequence parallelism.</li>
+              <li><strong>activations:</strong> activations outside the attention function cover $s / sp$ tokens, so they are sharded $sp$ ways. note that within a tensor-parallel group the layer norm inputs and block outputs are still replicated across the $tp$ devices.</li>
+              <li><strong>flops:</strong> the work per device is the same as with $sp \times tp$ way tensor parallelism, apart from the replicated layer norms and residual adds.</li>
+            </ul>
+
+            <h4>gradient synchronization in training</h4>
+
+            <p>the weights of a tensor-parallel shard are replicated across the $sp$ groups, and each group only sees its own slab of tokens, so each device computes a partial gradient for its shard. these must be summed across the $sp$ devices that hold the same shard (the sequence-parallel group, plus the data-parallel replicas if any), once per optimizer step. the volume is only $1 / tp$ of the model's gradients per device, and it is typically overlapped with the backward pass. if zero-3/fsdp is added, this becomes a reduce-scatter, with parameter all-gathers before each layer's compute.</p>
+
+            <h4>constraints and placement</h4>
+
+            <ul>
+              <li><strong>heads:</strong> the head count must be divisible by $sp \times tp$. with grouped-query attention, the limit is the number of kv heads, unless kv heads are replicated, which costs extra memory and communication.</li>
+              <li><strong>placement:</strong> tensor parallelism sends a collective on the critical path of every block, so the tensor-parallel group should sit on the fastest links, within an nvlink domain. the sequence-parallel groups come next and are more tolerant of slower links. pipeline and data parallelism are placed outside these.</li>
+              <li><strong>inference:</strong> as with ulysses alone, this combination is mostly useful for prefill. in decode there is one token per sequence, so there is no sequence dimension to shard.</li>
+            </ul>
+
+            <div class="sp">
+              <style>
+                .sp { background: var(--bg-surface); border: 1px solid var(--border-subtle); border-radius: 14px; padding: 24px; font-family: var(--font-sans); color: var(--text-primary); }
+                .sp-title { font-size: 13px; letter-spacing: .08em; text-transform: uppercase; color: var(--text-secondary); margin-bottom: 16px; }
+                .sp-title b { color: var(--accent); font-weight: 600; }
+                .sp-panel { background: var(--bg-base); border: 1px solid var(--border-subtle); border-radius: 10px; padding: 16px; }
+                .sp-panel svg { width: 100%; height: auto; display: block; }
+
+                .sp-node { fill: var(--bg-surface); stroke: var(--border-subtle); stroke-width: 1; }
+                .sp-on { fill: var(--accent-glow); stroke: var(--accent); stroke-width: 1; }
+                .sp-off { fill: none; stroke: var(--border-subtle); stroke-width: 1; }
+                .sp-name { font-family: var(--font-mono); font-size: 17px; font-weight: 600; fill: var(--text-primary); text-anchor: middle; }
+                .sp-name.g { fill: var(--accent); }
+                .sp-cap { font-family: var(--font-mono); font-size: 13px; fill: var(--text-secondary); text-anchor: middle; }
+                .sp-cap.g { fill: var(--accent); }
+                .sp-cap.l { text-anchor: start; }
+                .sp-cap.s { font-size: 11px; }
+                .sp-cap.x { font-size: 10px; }
+                .sp-pp { stroke: var(--accent); stroke-width: 1.5; fill: none; stroke-dasharray: 5 4; }
+                .sp-ad { stroke: var(--accent); stroke-width: 1.5; fill: none; stroke-dasharray: 5 4; }
+                .sp-ar { stroke: var(--text-secondary); stroke-width: 1.5; fill: none; stroke-dasharray: 5 4; }
+                .sp-a0 { stroke: var(--text-secondary); stroke-width: 1; fill: none; opacity: .5; }
+                .sp-a1 { stroke: var(--text-secondary); stroke-width: 1; fill: none; stroke-dasharray: 2 3; opacity: .8; }
+                .sp-br { stroke: var(--text-secondary); stroke-width: 1.2; fill: none; }
+                .sp-br.g { stroke: var(--accent); }
+                .sp-head-g { fill: var(--accent); }
+                .sp-head-s { fill: var(--text-secondary); }
+
+                .sp-legend { display: flex; gap: 18px; flex-wrap: wrap; margin-top: 14px; font-family: var(--font-mono); font-size: 10px; color: var(--text-secondary); }
+                .sp-legend i { display: inline-block; width: 14px; height: 9px; border-radius: 2px; margin-right: 6px; vertical-align: -1px; }
+                .sp-legend .lg { background: var(--accent-glow); border: 1px solid var(--accent); }
+                .sp-legend .le { border: 1px solid var(--border-subtle); }
+                .sp-legend .lp { border-top: 2px dashed var(--accent); height: 0; }
+                .sp-legend .ld { border-top: 2px dashed var(--text-secondary); height: 0; }
+                .sp-legend .l0 { border-top: 1px solid var(--text-secondary); height: 0; }
+                .sp-legend .l1 { border-top: 2px dotted var(--text-secondary); height: 0; }
+              </style>
+
+              <div class="sp-title"><b>ulysses + tensor parallelism</b> &nbsp;·&nbsp; 2d mesh &nbsp;·&nbsp; tp = 2, sp = 4 (8 gpus)</div>
+
+              <div class="sp-panel">
+                <svg viewBox="0 0 900 700" xmlns="http://www.w3.org/2000/svg">
+                  <defs>
+                    <marker id="sp-mk-g" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path class="sp-head-g" d="M0 0L10 5L0 10z"/></marker>
+                    <marker id="sp-mk-s" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path class="sp-head-s" d="M0 0L10 5L0 10z"/></marker>
+
+                    <!-- empty tensors: token slab (4 rows), grid 4 x 2 (slabs x tp head groups), grid 4 x 8 (slabs x sp*tp head groups) -->
+                    <g id="sp-es">
+                      <rect class="sp-off" x="0" y="0"  width="56" height="8" rx="2"/><rect class="sp-off" x="0" y="10" width="56" height="8" rx="2"/>
+                      <rect class="sp-off" x="0" y="20" width="56" height="8" rx="2"/><rect class="sp-off" x="0" y="30" width="56" height="8" rx="2"/>
+                    </g>
+                    <g id="sp-q2">
+                      <rect class="sp-off" x="0" y="0" width="27" height="8" rx="2"/><rect class="sp-off" x="29" y="0" width="27" height="8" rx="2"/>
+                    </g>
+                    <g id="sp-e2">
+                      <use href="#sp-q2" y="0"/><use href="#sp-q2" y="10"/><use href="#sp-q2" y="20"/><use href="#sp-q2" y="30"/>
+                    </g>
+                    <g id="sp-q8">
+                      <rect class="sp-off" x="0"  y="0" width="5" height="8" rx="1.5"/><rect class="sp-off" x="7"  y="0" width="5" height="8" rx="1.5"/>
+                      <rect class="sp-off" x="14" y="0" width="5" height="8" rx="1.5"/><rect class="sp-off" x="21" y="0" width="5" height="8" rx="1.5"/>
+                      <rect class="sp-off" x="30" y="0" width="5" height="8" rx="1.5"/><rect class="sp-off" x="37" y="0" width="5" height="8" rx="1.5"/>
+                      <rect class="sp-off" x="44" y="0" width="5" height="8" rx="1.5"/><rect class="sp-off" x="51" y="0" width="5" height="8" rx="1.5"/>
+                    </g>
+                    <g id="sp-e8">
+                      <use href="#sp-q8" y="0"/><use href="#sp-q8" y="10"/><use href="#sp-q8" y="20"/><use href="#sp-q8" y="30"/>
+                    </g>
+
+                    <!-- filled pieces: one slab row, one grid cell, one full column of the 4 x 8 grid -->
+                    <rect id="sp-fs" class="sp-on" width="56" height="8" rx="2"/>
+                    <rect id="sp-fg" class="sp-on" width="27" height="8" rx="2"/>
+                    <g id="sp-fk">
+                      <rect class="sp-on" x="0" y="0"  width="5" height="8" rx="1.5"/><rect class="sp-on" x="0" y="10" width="5" height="8" rx="1.5"/>
+                      <rect class="sp-on" x="0" y="20" width="5" height="8" rx="1.5"/><rect class="sp-on" x="0" y="30" width="5" height="8" rx="1.5"/>
+                    </g>
+                  </defs>
+
+                  <!-- top caption -->
+                  <text class="sp-cap g" x="450" y="24">sp groups run the ulysses all-to-alls · tp groups all-reduce partial sums</text>
+
+                  <!-- operation headers -->
+                  <text class="sp-cap" x="183" y="52">qkv proj</text>
+                  <text class="sp-cap s" x="183" y="67">local · nh/tp heads</text>
+                  <text class="sp-cap g" x="320" y="52">all-to-all #1</text>
+                  <text class="sp-cap s g" x="320" y="67">comm · sp group</text>
+                  <text class="sp-cap" x="458" y="52">attention</text>
+                  <text class="sp-cap s" x="458" y="67">local · nh/(sp·tp) heads</text>
+                  <text class="sp-cap g" x="596" y="52">all-to-all #2</text>
+                  <text class="sp-cap s g" x="596" y="67">comm · sp group</text>
+                  <text class="sp-cap" x="760" y="52">out proj + ffn</text>
+                  <text class="sp-cap s" x="760" y="67">tp all-reduce ×2</text>
+
+                  <!-- tp group labels (devices sharing the same sp_rank) -->
+                  <text class="sp-cap x l" x="14" y="79">tp group 0</text>
+                  <text class="sp-cap x l" x="14" y="209">tp group 1</text>
+                  <text class="sp-cap x l" x="14" y="339">tp group 2</text>
+                  <text class="sp-cap x l" x="14" y="469">tp group 3</text>
+
+                  <!-- device bands: ordered by sp_rank, then tp_rank -->
+                  <rect class="sp-node" x="80" y="84"  width="806" height="46" rx="8"/>
+                  <rect class="sp-node" x="80" y="134" width="806" height="46" rx="8"/>
+                  <rect class="sp-node" x="80" y="214" width="806" height="46" rx="8"/>
+                  <rect class="sp-node" x="80" y="264" width="806" height="46" rx="8"/>
+                  <rect class="sp-node" x="80" y="344" width="806" height="46" rx="8"/>
+                  <rect class="sp-node" x="80" y="394" width="806" height="46" rx="8"/>
+                  <rect class="sp-node" x="80" y="474" width="806" height="46" rx="8"/>
+                  <rect class="sp-node" x="80" y="524" width="806" height="46" rx="8"/>
+
+                  <text class="sp-cap s l" x="14" y="111">sp0 · tp0</text>
+                  <text class="sp-cap s l" x="14" y="161">sp0 · tp1</text>
+                  <text class="sp-cap s l" x="14" y="241">sp1 · tp0</text>
+                  <text class="sp-cap s l" x="14" y="291">sp1 · tp1</text>
+                  <text class="sp-cap s l" x="14" y="371">sp2 · tp0</text>
+                  <text class="sp-cap s l" x="14" y="421">sp2 · tp1</text>
+                  <text class="sp-cap s l" x="14" y="501">sp3 · tp0</text>
+                  <text class="sp-cap s l" x="14" y="551">sp3 · tp1</text>
+
+                  <!-- ============ empty tensor frames ============ -->
+                  <!-- sp0 · tp0 (ty 88) -->
+                  <use href="#sp-es" x="92" y="88"/><use href="#sp-e2" x="218" y="88"/><use href="#sp-e8" x="366" y="88"/><use href="#sp-e8" x="494" y="88"/><use href="#sp-e2" x="642" y="88"/><use href="#sp-es" x="822" y="88"/>
+                  <!-- sp0 · tp1 (138) -->
+                  <use href="#sp-es" x="92" y="138"/><use href="#sp-e2" x="218" y="138"/><use href="#sp-e8" x="366" y="138"/><use href="#sp-e8" x="494" y="138"/><use href="#sp-e2" x="642" y="138"/><use href="#sp-es" x="822" y="138"/>
+                  <!-- sp1 · tp0 (218) -->
+                  <use href="#sp-es" x="92" y="218"/><use href="#sp-e2" x="218" y="218"/><use href="#sp-e8" x="366" y="218"/><use href="#sp-e8" x="494" y="218"/><use href="#sp-e2" x="642" y="218"/><use href="#sp-es" x="822" y="218"/>
+                  <!-- sp1 · tp1 (268) -->
+                  <use href="#sp-es" x="92" y="268"/><use href="#sp-e2" x="218" y="268"/><use href="#sp-e8" x="366" y="268"/><use href="#sp-e8" x="494" y="268"/><use href="#sp-e2" x="642" y="268"/><use href="#sp-es" x="822" y="268"/>
+                  <!-- sp2 · tp0 (348) -->
+                  <use href="#sp-es" x="92" y="348"/><use href="#sp-e2" x="218" y="348"/><use href="#sp-e8" x="366" y="348"/><use href="#sp-e8" x="494" y="348"/><use href="#sp-e2" x="642" y="348"/><use href="#sp-es" x="822" y="348"/>
+                  <!-- sp2 · tp1 (398) -->
+                  <use href="#sp-es" x="92" y="398"/><use href="#sp-e2" x="218" y="398"/><use href="#sp-e8" x="366" y="398"/><use href="#sp-e8" x="494" y="398"/><use href="#sp-e2" x="642" y="398"/><use href="#sp-es" x="822" y="398"/>
+                  <!-- sp3 · tp0 (478) -->
+                  <use href="#sp-es" x="92" y="478"/><use href="#sp-e2" x="218" y="478"/><use href="#sp-e8" x="366" y="478"/><use href="#sp-e8" x="494" y="478"/><use href="#sp-e2" x="642" y="478"/><use href="#sp-es" x="822" y="478"/>
+                  <!-- sp3 · tp1 (528) -->
+                  <use href="#sp-es" x="92" y="528"/><use href="#sp-e2" x="218" y="528"/><use href="#sp-e8" x="366" y="528"/><use href="#sp-e8" x="494" y="528"/><use href="#sp-e2" x="642" y="528"/><use href="#sp-es" x="822" y="528"/>
+
+                  <!-- ============ blocks held by each device ============ -->
+                  <!-- sp0 · tp0 -->
+                  <use href="#sp-fs" x="92" y="88"/><use href="#sp-fg" x="218" y="88"/><use href="#sp-fk" x="366" y="88"/><use href="#sp-fk" x="494" y="88"/><use href="#sp-fg" x="642" y="88"/><use href="#sp-fs" x="822" y="88"/>
+                  <!-- sp0 · tp1 -->
+                  <use href="#sp-fs" x="92" y="138"/><use href="#sp-fg" x="247" y="138"/><use href="#sp-fk" x="396" y="138"/><use href="#sp-fk" x="524" y="138"/><use href="#sp-fg" x="671" y="138"/><use href="#sp-fs" x="822" y="138"/>
+                  <!-- sp1 · tp0 -->
+                  <use href="#sp-fs" x="92" y="228"/><use href="#sp-fg" x="218" y="228"/><use href="#sp-fk" x="373" y="218"/><use href="#sp-fk" x="501" y="218"/><use href="#sp-fg" x="642" y="228"/><use href="#sp-fs" x="822" y="228"/>
+                  <!-- sp1 · tp1 -->
+                  <use href="#sp-fs" x="92" y="278"/><use href="#sp-fg" x="247" y="278"/><use href="#sp-fk" x="403" y="268"/><use href="#sp-fk" x="531" y="268"/><use href="#sp-fg" x="671" y="278"/><use href="#sp-fs" x="822" y="278"/>
+                  <!-- sp2 · tp0 -->
+                  <use href="#sp-fs" x="92" y="368"/><use href="#sp-fg" x="218" y="368"/><use href="#sp-fk" x="380" y="348"/><use href="#sp-fk" x="508" y="348"/><use href="#sp-fg" x="642" y="368"/><use href="#sp-fs" x="822" y="368"/>
+                  <!-- sp2 · tp1 -->
+                  <use href="#sp-fs" x="92" y="418"/><use href="#sp-fg" x="247" y="418"/><use href="#sp-fk" x="410" y="398"/><use href="#sp-fk" x="538" y="398"/><use href="#sp-fg" x="671" y="418"/><use href="#sp-fs" x="822" y="418"/>
+                  <!-- sp3 · tp0 -->
+                  <use href="#sp-fs" x="92" y="508"/><use href="#sp-fg" x="218" y="508"/><use href="#sp-fk" x="387" y="478"/><use href="#sp-fk" x="515" y="478"/><use href="#sp-fg" x="642" y="508"/><use href="#sp-fs" x="822" y="508"/>
+                  <!-- sp3 · tp1 -->
+                  <use href="#sp-fs" x="92" y="558"/><use href="#sp-fg" x="247" y="558"/><use href="#sp-fk" x="417" y="528"/><use href="#sp-fk" x="545" y="528"/><use href="#sp-fg" x="671" y="558"/><use href="#sp-fs" x="822" y="558"/>
+
+                  <!-- ============ local compute arrows ============ -->
+                  <line class="sp-pp" x1="152" y1="107" x2="214" y2="107" marker-end="url(#sp-mk-g)"/><line class="sp-pp" x1="426" y1="107" x2="490" y2="107" marker-end="url(#sp-mk-g)"/><line class="sp-pp" x1="702" y1="107" x2="818" y2="107" marker-end="url(#sp-mk-g)"/>
+                  <line class="sp-pp" x1="152" y1="157" x2="214" y2="157" marker-end="url(#sp-mk-g)"/><line class="sp-pp" x1="426" y1="157" x2="490" y2="157" marker-end="url(#sp-mk-g)"/><line class="sp-pp" x1="702" y1="157" x2="818" y2="157" marker-end="url(#sp-mk-g)"/>
+                  <line class="sp-pp" x1="152" y1="237" x2="214" y2="237" marker-end="url(#sp-mk-g)"/><line class="sp-pp" x1="426" y1="237" x2="490" y2="237" marker-end="url(#sp-mk-g)"/><line class="sp-pp" x1="702" y1="237" x2="818" y2="237" marker-end="url(#sp-mk-g)"/>
+                  <line class="sp-pp" x1="152" y1="287" x2="214" y2="287" marker-end="url(#sp-mk-g)"/><line class="sp-pp" x1="426" y1="287" x2="490" y2="287" marker-end="url(#sp-mk-g)"/><line class="sp-pp" x1="702" y1="287" x2="818" y2="287" marker-end="url(#sp-mk-g)"/>
+                  <line class="sp-pp" x1="152" y1="367" x2="214" y2="367" marker-end="url(#sp-mk-g)"/><line class="sp-pp" x1="426" y1="367" x2="490" y2="367" marker-end="url(#sp-mk-g)"/><line class="sp-pp" x1="702" y1="367" x2="818" y2="367" marker-end="url(#sp-mk-g)"/>
+                  <line class="sp-pp" x1="152" y1="417" x2="214" y2="417" marker-end="url(#sp-mk-g)"/><line class="sp-pp" x1="426" y1="417" x2="490" y2="417" marker-end="url(#sp-mk-g)"/><line class="sp-pp" x1="702" y1="417" x2="818" y2="417" marker-end="url(#sp-mk-g)"/>
+                  <line class="sp-pp" x1="152" y1="497" x2="214" y2="497" marker-end="url(#sp-mk-g)"/><line class="sp-pp" x1="426" y1="497" x2="490" y2="497" marker-end="url(#sp-mk-g)"/><line class="sp-pp" x1="702" y1="497" x2="818" y2="497" marker-end="url(#sp-mk-g)"/>
+                  <line class="sp-pp" x1="152" y1="547" x2="214" y2="547" marker-end="url(#sp-mk-g)"/><line class="sp-pp" x1="426" y1="547" x2="490" y2="547" marker-end="url(#sp-mk-g)"/><line class="sp-pp" x1="702" y1="547" x2="818" y2="547" marker-end="url(#sp-mk-g)"/>
+
+                  <!-- ============ all-to-all #1, sp group of tp_rank 0 (solid) ============ -->
+                  <line class="sp-a0" x1="280" y1="107" x2="364" y2="237"/><line class="sp-a0" x1="280" y1="107" x2="364" y2="367"/><line class="sp-a0" x1="280" y1="107" x2="364" y2="497"/>
+                  <line class="sp-a0" x1="280" y1="237" x2="364" y2="107"/><line class="sp-a0" x1="280" y1="237" x2="364" y2="367"/><line class="sp-a0" x1="280" y1="237" x2="364" y2="497"/>
+                  <line class="sp-a0" x1="280" y1="367" x2="364" y2="107"/><line class="sp-a0" x1="280" y1="367" x2="364" y2="237"/><line class="sp-a0" x1="280" y1="367" x2="364" y2="497"/>
+                  <line class="sp-a0" x1="280" y1="497" x2="364" y2="107"/><line class="sp-a0" x1="280" y1="497" x2="364" y2="237"/><line class="sp-a0" x1="280" y1="497" x2="364" y2="367"/>
+                  <!-- all-to-all #1, sp group of tp_rank 1 (dotted) -->
+                  <line class="sp-a1" x1="280" y1="157" x2="364" y2="287"/><line class="sp-a1" x1="280" y1="157" x2="364" y2="417"/><line class="sp-a1" x1="280" y1="157" x2="364" y2="547"/>
+                  <line class="sp-a1" x1="280" y1="287" x2="364" y2="157"/><line class="sp-a1" x1="280" y1="287" x2="364" y2="417"/><line class="sp-a1" x1="280" y1="287" x2="364" y2="547"/>
+                  <line class="sp-a1" x1="280" y1="417" x2="364" y2="157"/><line class="sp-a1" x1="280" y1="417" x2="364" y2="287"/><line class="sp-a1" x1="280" y1="417" x2="364" y2="547"/>
+                  <line class="sp-a1" x1="280" y1="547" x2="364" y2="157"/><line class="sp-a1" x1="280" y1="547" x2="364" y2="287"/><line class="sp-a1" x1="280" y1="547" x2="364" y2="417"/>
+                  <!-- blocks that stay -->
+                  <line class="sp-ad" x1="280" y1="107" x2="364" y2="107"/><line class="sp-ad" x1="280" y1="157" x2="364" y2="157"/>
+                  <line class="sp-ad" x1="280" y1="237" x2="364" y2="237"/><line class="sp-ad" x1="280" y1="287" x2="364" y2="287"/>
+                  <line class="sp-ad" x1="280" y1="367" x2="364" y2="367"/><line class="sp-ad" x1="280" y1="417" x2="364" y2="417"/>
+                  <line class="sp-ad" x1="280" y1="497" x2="364" y2="497"/><line class="sp-ad" x1="280" y1="547" x2="364" y2="547"/>
+
+                  <!-- ============ all-to-all #2 ============ -->
+                  <line class="sp-a0" x1="556" y1="107" x2="640" y2="237"/><line class="sp-a0" x1="556" y1="107" x2="640" y2="367"/><line class="sp-a0" x1="556" y1="107" x2="640" y2="497"/>
+                  <line class="sp-a0" x1="556" y1="237" x2="640" y2="107"/><line class="sp-a0" x1="556" y1="237" x2="640" y2="367"/><line class="sp-a0" x1="556" y1="237" x2="640" y2="497"/>
+                  <line class="sp-a0" x1="556" y1="367" x2="640" y2="107"/><line class="sp-a0" x1="556" y1="367" x2="640" y2="237"/><line class="sp-a0" x1="556" y1="367" x2="640" y2="497"/>
+                  <line class="sp-a0" x1="556" y1="497" x2="640" y2="107"/><line class="sp-a0" x1="556" y1="497" x2="640" y2="237"/><line class="sp-a0" x1="556" y1="497" x2="640" y2="367"/>
+                  <line class="sp-a1" x1="556" y1="157" x2="640" y2="287"/><line class="sp-a1" x1="556" y1="157" x2="640" y2="417"/><line class="sp-a1" x1="556" y1="157" x2="640" y2="547"/>
+                  <line class="sp-a1" x1="556" y1="287" x2="640" y2="157"/><line class="sp-a1" x1="556" y1="287" x2="640" y2="417"/><line class="sp-a1" x1="556" y1="287" x2="640" y2="547"/>
+                  <line class="sp-a1" x1="556" y1="417" x2="640" y2="157"/><line class="sp-a1" x1="556" y1="417" x2="640" y2="287"/><line class="sp-a1" x1="556" y1="417" x2="640" y2="547"/>
+                  <line class="sp-a1" x1="556" y1="547" x2="640" y2="157"/><line class="sp-a1" x1="556" y1="547" x2="640" y2="287"/><line class="sp-a1" x1="556" y1="547" x2="640" y2="417"/>
+                  <line class="sp-ad" x1="556" y1="107" x2="640" y2="107"/><line class="sp-ad" x1="556" y1="157" x2="640" y2="157"/>
+                  <line class="sp-ad" x1="556" y1="237" x2="640" y2="237"/><line class="sp-ad" x1="556" y1="287" x2="640" y2="287"/>
+                  <line class="sp-ad" x1="556" y1="367" x2="640" y2="367"/><line class="sp-ad" x1="556" y1="417" x2="640" y2="417"/>
+                  <line class="sp-ad" x1="556" y1="497" x2="640" y2="497"/><line class="sp-ad" x1="556" y1="547" x2="640" y2="547"/>
+
+                  <!-- ============ tp all-reduce inside each tp group ============ -->
+                  <line class="sp-ar" x1="740" y1="111" x2="740" y2="153" marker-start="url(#sp-mk-s)" marker-end="url(#sp-mk-s)"/>
+                  <text class="sp-cap x l" x="748" y="135">all-reduce</text>
+                  <line class="sp-ar" x1="740" y1="241" x2="740" y2="283" marker-start="url(#sp-mk-s)" marker-end="url(#sp-mk-s)"/>
+                  <text class="sp-cap x l" x="748" y="265">all-reduce</text>
+                  <line class="sp-ar" x1="740" y1="371" x2="740" y2="413" marker-start="url(#sp-mk-s)" marker-end="url(#sp-mk-s)"/>
+                  <text class="sp-cap x l" x="748" y="395">all-reduce</text>
+                  <line class="sp-ar" x1="740" y1="501" x2="740" y2="543" marker-start="url(#sp-mk-s)" marker-end="url(#sp-mk-s)"/>
+                  <text class="sp-cap x l" x="748" y="525">all-reduce</text>
+
+                  <!-- tensor names and shapes -->
+                  <text class="sp-cap s g" x="120" y="588">x</text>
+                  <text class="sp-cap x" x="120" y="602">[b, s/sp, d]</text>
+                  <text class="sp-cap s g" x="246" y="588">q · k · v</text>
+                  <text class="sp-cap x" x="246" y="602">[b, s/sp,</text>
+                  <text class="sp-cap x" x="246" y="614">nh/tp, d_head]</text>
+                  <text class="sp-cap s g" x="394" y="588">q · k · v</text>
+                  <text class="sp-cap x" x="394" y="602">[b, s,</text>
+                  <text class="sp-cap x" x="394" y="614">nh/(sp·tp), d_head]</text>
+                  <text class="sp-cap s g" x="522" y="588">attn out</text>
+                  <text class="sp-cap x" x="522" y="602">[b, s,</text>
+                  <text class="sp-cap x" x="522" y="614">nh/(sp·tp), d_head]</text>
+                  <text class="sp-cap s g" x="670" y="588">attn out</text>
+                  <text class="sp-cap x" x="670" y="602">[b, s/sp,</text>
+                  <text class="sp-cap x" x="670" y="614">nh/tp, d_head]</text>
+                  <text class="sp-cap s g" x="850" y="588">y</text>
+                  <text class="sp-cap x" x="850" y="602">[b, s/sp, d]</text>
+
+                  <!-- sharding brackets -->
+                  <path class="sp-br" d="M 92 626 V 632 H 274 V 626"/>
+                  <text class="sp-cap s" x="183" y="648">seq ÷ sp · heads ÷ tp</text>
+                  <path class="sp-br g" d="M 366 626 V 632 H 550 V 626"/>
+                  <text class="sp-cap s g" x="458" y="648">full seq · heads ÷ (sp·tp)</text>
+                  <path class="sp-br" d="M 642 626 V 632 H 878 V 626"/>
+                  <text class="sp-cap s" x="760" y="648">seq ÷ sp · heads ÷ tp</text>
+
+                  <!-- takeaway -->
+                  <text class="sp-name g" x="450" y="686">attention sees the full sequence, but only nh/(sp·tp) heads</text>
+                </svg>
+              </div>
+
+              <div class="sp-legend">
+                <span><i class="lg"></i>block held on this device</span>
+                <span><i class="le"></i>block held on another device</span>
+                <span><i class="lp"></i>local compute · diagonal blocks stay in the all-to-all</span>
+                <span><i class="l0"></i>all-to-all, sp group of tp_rank 0</span>
+                <span><i class="l1"></i>all-to-all, sp group of tp_rank 1</span>
+                <span><i class="ld"></i>all-reduce inside a tp group</span>
+                <span>grids: rows = token slabs (s/sp each), columns = head groups (nh/tp, then nh/(sp·tp) each)</span>
+              </div>
+            </div>
 
         </section>
 
