@@ -3229,7 +3229,295 @@
               </div>
             </div>
 
-        </section>
+        <h3>ring attention</h3>
+
+        <p>paper: <a href="https://arxiv.org/abs/2310.01889">ring attention with block-wise transformers for near-infinite context</a></p>
+
+        <p>we saw that ulysses keeps the communication size per device from growing with increasing sequence lengths, as long as the device count also increases proportionally. the focus of ring attention is different: it tries to make communication and computation concurrent, so that the former hides behind the latter and the communication costs don't significantly impact the overall throughput, during both training and inference.</p>
+
+        <p>ring attention also starts with each device holding a copy of the entire model and a contiguous fraction of the sequence. the dense projection layers proceed independently; where it differs from ulysses is in its handling of the attention function. at this stage, each device <code>i</code> holds the tensors <code>q_i, k_i, v_i</code>. to obtain the attention output for its chunk of the sequence, each device needs access to the key-value pairs stored at the other devices: the queries of a token must attend to the keys of all tokens in the sequence to obtain the similarity tensor (<code>Q @ K^T</code>), which is followed by a mat-mul with all of the values.</p>
+
+        <p>this is implemented by placing the devices in a logical ring. each device computes a part of the similarity tensor using the key-value block it currently holds. after that computation, the key-value block is rotated: device <code>i</code> passes its block to device <code>i+1</code> and receives the block of device <code>i-1</code>. this is followed by another round of computation on the newly received block, then another rotation, and so on. after <code>P</code> compute steps (and <code>P - 1</code> transfers), every query block has attended to every key-value block, and each device has the exact attention output for the part of the sequence it holds. note that no device ever holds the whole key-value sequence: at any moment it holds only its own block and the one being received, which is why the memory per device stays proportional to <code>s/P</code>.</p>
+
+        <p>a vanilla implementation would defeat the purpose of sharding along the sequence dimension: gathering all keys and values would need full-length <code>K</code> and <code>V</code> at every device, plus an <code>(s/P) x s</code> similarity matrix per head. to counter this, ring attention uses a block-wise implementation of attention that processes key-value blocks as they stream in, so the similarity scores are computed tile by tile on-chip and are never stored in full: the largest score tensor that ever exists is a single tile, and memory per device stays proportional to <code>s/P</code>. the blocks can be handled one after another because of online softmax: each device keeps a running maximum and normalizer along with its running output, and rescales them as each new block arrives, so the final result is exact, not approximate. flash attention uses the same principle to reduce memory spikes and memory traffic within a single device; ring attention applies it across devices.</p>
+
+        <p>the rotation of key-value blocks runs in parallel with the computation on the current block. each step does compute proportional to <code>(s/P)^2</code> and transfers data proportional to <code>s/P</code>, so the compute-to-communication ratio improves as each device holds more tokens. for a sufficiently large per-device chunk, the communication hides completely behind the computation and doesn't show up in the overall throughput.</p>
+
+        <h4>trade-offs</h4>
+
+        <ul>
+            <li><strong>communication volume:</strong> each device sends about <code>2 * s * d</code> elements of keys and values per layer (for mha, batch size 1), and this does not shrink as <code>P</code> grows. that is more than ulysses sends, but it is hidden behind compute, which is the design bet of ring attention. with grouped-query attention, only the kv heads are sent, which reduces the traffic.</li>
+            <li><strong>no head-count limit:</strong> ulysses caps the degree of parallelism at the number of heads (or kv heads). ring attention shards only the sequence, so <code>P</code> is limited by the sequence length and the overlap condition instead. this is its main practical advantage for very long contexts, and it also works across nodes, since overlapped point-to-point transfers tolerate slower links better than all-to-alls do.</li>
+            <li><strong>causal-mask imbalance:</strong> with contiguous slabs and a causal mask, the first device only needs its own block, while the last needs all of them, so a large part of the work falls on masked blocks and the load is uneven across devices. fixes assign non-contiguous pieces to each device, such as striped attention or a zigzag assignment where each device holds one early chunk and one late chunk.</li>
+            <li><strong>backward pass:</strong> it rotates the key-value blocks again and also circulates the partial gradients for keys and values, so it moves roughly twice the traffic of the forward pass.</li>
+            <li><strong>inference:</strong> ring attention fits the pre-fill stage. in decode, a kv cache sharded along the sequence is used differently: the single new query is sent to every device, each device attends over its shard of the cache, and the partial results are merged using their stored normalizers.</li>
+        </ul>
+
+<div class="ra">
+  <style>
+    .ra { background: var(--bg-surface); border: 1px solid var(--border-subtle); border-radius: 14px; padding: 24px; font-family: var(--font-sans); color: var(--text-primary); }
+    .ra-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 16px; }
+    .ra-title { font-size: 13px; letter-spacing: .08em; text-transform: uppercase; color: var(--text-secondary); }
+    .ra-title b { color: var(--accent); font-weight: 600; }
+    .ra-toggle { font-family: var(--font-mono); font-size: 11px; letter-spacing: .06em; text-transform: uppercase; color: var(--accent); background: var(--accent-glow); border: 1px solid var(--accent); border-radius: 8px; padding: 6px 12px; cursor: pointer; flex-shrink: 0; min-width: 84px; transition: opacity .2s; }
+    .ra-toggle:hover { opacity: .8; }
+    .ra-toggle:active { opacity: .6; }
+    .ra-panel { background: var(--bg-base); border: 1px solid var(--border-subtle); border-radius: 10px; padding: 16px; }
+    .ra-panel svg { width: 100%; height: auto; display: block; }
+
+    .ra-node { fill: var(--bg-surface); stroke: var(--border-subtle); stroke-width: 1; transition: stroke .25s; }
+    .ra-node.on { stroke: var(--accent); }
+    .ra-chip { fill: var(--accent-glow); stroke: var(--accent); stroke-width: 1.2; }
+    .ra-chip.q { fill: var(--bg-surface); }
+    .ra-slot { fill: none; stroke: var(--text-secondary); stroke-width: 1; stroke-dasharray: 3 3; }
+    .ra-tile { fill: none; stroke: var(--border-subtle); stroke-width: 1; transition: fill .5s, stroke .5s; }
+    .ra-tile.done { fill: var(--accent-glow); stroke: var(--accent); }
+    .ra-name { font-family: var(--font-mono); font-size: 17px; font-weight: 600; fill: var(--text-primary); text-anchor: middle; }
+    .ra-name.g { fill: var(--accent); }
+    .ra-cap { font-family: var(--font-mono); font-size: 13px; fill: var(--text-secondary); text-anchor: middle; }
+    .ra-cap.g { fill: var(--accent); }
+    .ra-cap.l { text-anchor: start; }
+    .ra-cap.s { font-size: 11px; }
+    .ra-cap.x { font-size: 10px; }
+    .ra-pp { stroke: var(--accent); stroke-width: 1.5; fill: none; stroke-dasharray: 5 4; animation: ra-flow 1s linear infinite; }
+    .ra-lp { stroke: var(--text-secondary); stroke-width: 1.5; fill: none; stroke-dasharray: 5 4; animation: ra-flow 1s linear infinite; }
+    .ra-head-g { fill: var(--accent); }
+    .ra-head-s { fill: var(--text-secondary); }
+    @keyframes ra-flow { to { stroke-dashoffset: -9; } }
+
+    .ra-legend { display: flex; gap: 18px; flex-wrap: wrap; margin-top: 14px; font-family: var(--font-mono); font-size: 10px; color: var(--text-secondary); }
+    .ra-legend i { display: inline-block; width: 14px; height: 9px; border-radius: 2px; margin-right: 6px; vertical-align: -1px; }
+    .ra-legend .lg { background: var(--accent-glow); border: 1px solid var(--accent); }
+    .ra-legend .le { border: 1px solid var(--border-subtle); }
+    .ra-legend .lp { border-top: 2px dashed var(--accent); height: 0; }
+    .ra-legend .ld { border-top: 2px dashed var(--text-secondary); height: 0; }
+  </style>
+
+  <div class="ra-head">
+    <div class="ra-title"><b>ring attention</b> &nbsp;·&nbsp; kv blocks rotate while attention is computed &nbsp;·&nbsp; P = 4</div>
+    <button class="ra-toggle" type="button">▶ start</button>
+  </div>
+
+  <div class="ra-panel">
+    <svg viewBox="0 0 900 450" xmlns="http://www.w3.org/2000/svg">
+      <defs>
+        <marker id="ra-mk-g" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path class="ra-head-g" d="M0 0L10 5L0 10z"/></marker>
+        <marker id="ra-mk-s" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path class="ra-head-s" d="M0 0L10 5L0 10z"/></marker>
+      </defs>
+
+      <!-- top caption + step status -->
+      <text class="ra-cap s g ra-step" x="450" y="304">step 0</text>
+      <text class="ra-cap g" x="450" y="26">device i keeps q_i · kv blocks travel i → i+1 · tiles accumulate with online softmax</text>
+
+      <!-- ============ devices ============ -->
+      <!-- device 0 (cx 150) -->
+      <rect class="ra-node ra-dev" x="65" y="70" width="170" height="200" rx="8"/>
+      <text class="ra-cap" x="150" y="90">device 0</text>
+      <rect class="ra-chip q" x="100" y="98" width="100" height="24" rx="4"/>
+      <text class="ra-cap s g" x="150" y="114">q0 (fixed)</text>
+      <rect class="ra-slot" x="100" y="134" width="100" height="26" rx="4"/>
+      <text class="ra-cap x" x="150" y="176">kv block held</text>
+      <text class="ra-cap x" x="150" y="188">score tiles · q0 · kv_j</text>
+      <rect class="ra-tile" x="73"  y="194" width="34" height="20" rx="3"/>
+      <rect class="ra-tile" x="113" y="194" width="34" height="20" rx="3"/>
+      <rect class="ra-tile" x="153" y="194" width="34" height="20" rx="3"/>
+      <rect class="ra-tile" x="193" y="194" width="34" height="20" rx="3"/>
+      <text class="ra-cap x" x="90"  y="228">kv0</text><text class="ra-cap x" x="130" y="228">kv1</text><text class="ra-cap x" x="170" y="228">kv2</text><text class="ra-cap x" x="210" y="228">kv3</text>
+      <text class="ra-cap x g" x="150" y="258">running m, l, o</text>
+
+      <!-- device 1 (cx 350) -->
+      <rect class="ra-node ra-dev" x="265" y="70" width="170" height="200" rx="8"/>
+      <text class="ra-cap" x="350" y="90">device 1</text>
+      <rect class="ra-chip q" x="300" y="98" width="100" height="24" rx="4"/>
+      <text class="ra-cap s g" x="350" y="114">q1 (fixed)</text>
+      <rect class="ra-slot" x="300" y="134" width="100" height="26" rx="4"/>
+      <text class="ra-cap x" x="350" y="176">kv block held</text>
+      <text class="ra-cap x" x="350" y="188">score tiles · q1 · kv_j</text>
+      <rect class="ra-tile" x="273" y="194" width="34" height="20" rx="3"/>
+      <rect class="ra-tile" x="313" y="194" width="34" height="20" rx="3"/>
+      <rect class="ra-tile" x="353" y="194" width="34" height="20" rx="3"/>
+      <rect class="ra-tile" x="393" y="194" width="34" height="20" rx="3"/>
+      <text class="ra-cap x" x="290" y="228">kv0</text><text class="ra-cap x" x="330" y="228">kv1</text><text class="ra-cap x" x="370" y="228">kv2</text><text class="ra-cap x" x="410" y="228">kv3</text>
+      <text class="ra-cap x g" x="350" y="258">running m, l, o</text>
+
+      <!-- device 2 (cx 550) -->
+      <rect class="ra-node ra-dev" x="465" y="70" width="170" height="200" rx="8"/>
+      <text class="ra-cap" x="550" y="90">device 2</text>
+      <rect class="ra-chip q" x="500" y="98" width="100" height="24" rx="4"/>
+      <text class="ra-cap s g" x="550" y="114">q2 (fixed)</text>
+      <rect class="ra-slot" x="500" y="134" width="100" height="26" rx="4"/>
+      <text class="ra-cap x" x="550" y="176">kv block held</text>
+      <text class="ra-cap x" x="550" y="188">score tiles · q2 · kv_j</text>
+      <rect class="ra-tile" x="473" y="194" width="34" height="20" rx="3"/>
+      <rect class="ra-tile" x="513" y="194" width="34" height="20" rx="3"/>
+      <rect class="ra-tile" x="553" y="194" width="34" height="20" rx="3"/>
+      <rect class="ra-tile" x="593" y="194" width="34" height="20" rx="3"/>
+      <text class="ra-cap x" x="490" y="228">kv0</text><text class="ra-cap x" x="530" y="228">kv1</text><text class="ra-cap x" x="570" y="228">kv2</text><text class="ra-cap x" x="610" y="228">kv3</text>
+      <text class="ra-cap x g" x="550" y="258">running m, l, o</text>
+
+      <!-- device 3 (cx 750) -->
+      <rect class="ra-node ra-dev" x="665" y="70" width="170" height="200" rx="8"/>
+      <text class="ra-cap" x="750" y="90">device 3 = p−1</text>
+      <rect class="ra-chip q" x="700" y="98" width="100" height="24" rx="4"/>
+      <text class="ra-cap s g" x="750" y="114">q3 (fixed)</text>
+      <rect class="ra-slot" x="700" y="134" width="100" height="26" rx="4"/>
+      <text class="ra-cap x" x="750" y="176">kv block held</text>
+      <text class="ra-cap x" x="750" y="188">score tiles · q3 · kv_j</text>
+      <rect class="ra-tile" x="673" y="194" width="34" height="20" rx="3"/>
+      <rect class="ra-tile" x="713" y="194" width="34" height="20" rx="3"/>
+      <rect class="ra-tile" x="753" y="194" width="34" height="20" rx="3"/>
+      <rect class="ra-tile" x="793" y="194" width="34" height="20" rx="3"/>
+      <text class="ra-cap x" x="690" y="228">kv0</text><text class="ra-cap x" x="730" y="228">kv1</text><text class="ra-cap x" x="770" y="228">kv2</text><text class="ra-cap x" x="810" y="228">kv3</text>
+      <text class="ra-cap x g" x="750" y="258">running m, l, o</text>
+
+      <!-- forward ring links -->
+      <line class="ra-pp" x1="239" y1="147" x2="261" y2="147" marker-end="url(#ra-mk-g)"/>
+      <line class="ra-pp" x1="439" y1="147" x2="461" y2="147" marker-end="url(#ra-mk-g)"/>
+      <line class="ra-pp" x1="639" y1="147" x2="661" y2="147" marker-end="url(#ra-mk-g)"/>
+
+      <!-- ring closure: device p−1 → device 0 -->
+      <path class="ra-lp" d="M 839 147 H 872 V 330 H 150 V 276" fill="none" marker-end="url(#ra-mk-s)"/>
+      <text class="ra-cap" x="510" y="352">ring closure: device p−1 → device 0</text>
+      <text class="ra-cap s" x="510" y="372">each step moves ~s/P tokens of k, v · compute per step ∝ (s/P)²</text>
+
+      <!-- moving kv blocks are drawn here -->
+      <g class="ra-layer"></g>
+
+      <!-- takeaway -->
+      <text class="ra-cap" x="450" y="410">p compute steps, p−1 transfers · the transfer hides behind the compute</text>
+      <text class="ra-name g" x="450" y="438">every q block sees every kv block · exact output, memory ∝ s/P</text>
+    </svg>
+  </div>
+
+  <div class="ra-legend">
+    <span><i class="lg"></i>kv block / processed score tile</span>
+    <span><i class="le"></i>tile not yet computed</span>
+    <span><i class="lp"></i>kv rotation: device i → i+1</span>
+    <span><i class="ld"></i>kv rotation: device p−1 → 0</span>
+  </div>
+
+  <script>
+  (function () {
+    var root = (document.currentScript && document.currentScript.closest('.ra')) || document.querySelector('.ra');
+    var NS = 'http://www.w3.org/2000/svg';
+    var P = 4, MOVE = 1200, GAP = 500, PAUSE = 2400;
+    var layer = root.querySelector('.ra-layer');
+    var devs = root.querySelectorAll('.ra-dev');
+    var tiles = root.querySelectorAll('.ra-tile');
+    var stepEl = root.querySelector('.ra-step');
+    var btn = root.querySelector('.ra-toggle');
+
+    function pos(i) { return { x: 150 + 200 * i, y: 147 }; }
+    function tr(p) { return 'translate(' + p.x + 'px,' + p.y + 'px)'; }
+
+    var gen = 0, running = false, t, chips, held;
+
+    function later(fn, ms) {
+      var g = gen;
+      setTimeout(function () { if (g === gen) fn(); }, ms);
+    }
+
+    function mk(block, at) {
+      var g = document.createElementNS(NS, 'g');
+      var r = document.createElementNS(NS, 'rect');
+      r.setAttribute('x', -36); r.setAttribute('y', -13);
+      r.setAttribute('width', 72); r.setAttribute('height', 26); r.setAttribute('rx', 4);
+      r.setAttribute('class', 'ra-chip');
+      var tx = document.createElementNS(NS, 'text');
+      tx.setAttribute('class', 'ra-cap s g');
+      tx.setAttribute('y', 4);
+      tx.textContent = 'kv' + block;
+      g.appendChild(r); g.appendChild(tx);
+      g.style.transform = tr(at);
+      layer.appendChild(g);
+      return g;
+    }
+
+    function setup() {
+      while (layer.firstChild) layer.removeChild(layer.firstChild);
+      for (var k = 0; k < tiles.length; k++) tiles[k].classList.remove('done');
+      for (var d = 0; d < P; d++) devs[d].classList.remove('on');
+      t = 0; chips = []; held = [];
+      for (var i = 0; i < P; i++) { held[i] = i; chips[i] = mk(i, pos(i)); }
+      stepEl.textContent = 'step 0';
+    }
+
+    function step() {
+      var last = (t === P - 1), i;
+      stepEl.textContent = 'step ' + (t + 1) + '/' + P + ' · ' + (last ? 'compute only, no send' : 'compute ‖ send kv');
+
+      // compute: device i processes the kv block it holds
+      for (i = 0; i < P; i++) {
+        devs[i].classList.add('on');
+        tiles[i * P + held[i]].classList.add('done');
+      }
+
+      // send: a copy of each held block travels to the next device while compute runs
+      if (!last) {
+        var copies = [];
+        for (i = 0; i < P; i++) {
+          var to = (i + 1) % P;
+          var c = mk(held[i], pos(i));
+          c.style.transform = tr(pos(to));
+          if (i < P - 1) {
+            c.animate([{ transform: tr(pos(i)) }, { transform: tr(pos(to)) }], { duration: MOVE, easing: 'ease-in-out' });
+          } else {
+            var A = pos(P - 1), B = { x: 872, y: 147 }, C = { x: 872, y: 330 }, D = { x: 150, y: 330 }, E = pos(0);
+            c.animate([
+              { transform: tr(A), offset: 0 },
+              { transform: tr(B), offset: 0.10 },
+              { transform: tr(C), offset: 0.252 },
+              { transform: tr(D), offset: 0.849 },
+              { transform: tr(E), offset: 1 }
+            ], { duration: MOVE, easing: 'ease-in-out' });
+          }
+          copies[to] = c;
+        }
+        later(function () {
+          chips.forEach(function (o) { o.remove(); });
+          var nh = [];
+          for (var j = 0; j < P; j++) nh[(j + 1) % P] = held[j];
+          held = nh; chips = copies;
+        }, MOVE);
+      }
+
+      later(function () {
+        for (var d = 0; d < P; d++) devs[d].classList.remove('on');
+        t++;
+        if (t < P) {
+          later(step, GAP);
+        } else {
+          later(function () { setup(); later(step, GAP); }, PAUSE);
+        }
+      }, MOVE);
+    }
+
+    function reset() {
+      gen++;
+      running = false;
+      setup();
+      btn.textContent = '▶ start';
+    }
+
+    function toggle() {
+      if (running) {
+        reset();
+      } else {
+        running = true;
+        btn.textContent = '■ stop';
+        later(step, 400);
+      }
+    }
+
+    btn.addEventListener('click', toggle);
+    reset();
+  })();
+  </script>
+</div>
+
+
+        
+    </section>
 
         <footer>
             <span>gpu parallelism paradigms</span>
